@@ -118,7 +118,7 @@ export function sync3D(mapChanged = false): void {
   map3d.setLabels(m.rooms.map((r) => ({ id: r.id, name: r.name, x: r.x, y: r.y, sel: S.selected.includes(r.id) })));
   map3d.setRestrictions(m.frame ? m.restrictions.map((r) => ({ type: r.type, pts: itemPx(r) })) : []);
   const markers: Marker3D[] = groupObstacles(m.obstacles ?? [], m.scale).map((g) => ({
-    x: g.x, y: g.y, cls: g.kind, title: g.title, icon: OBSTACLE_ICON[g.kind], count: g.count,
+    x: g.x, y: g.y, cls: g.kind, title: g.title, icon: OBSTACLE_ICON[g.kind], count: g.count, photoId: g.photoId,
   }));
   if (m.goto) markers.push({ x: m.goto[0], y: m.goto[1], cls: "goto", title: "Where the robot is heading", icon: "target" });
   map3d.setThings(m, markers);

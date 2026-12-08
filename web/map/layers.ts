@@ -4,12 +4,13 @@
 
 import { $, $$, closest, cssVar, esc, icon, pct, toast } from "../dom";
 import { S, type Layers } from "../state";
-import type { Obstacle, ObstacleKind, Polyline } from "../types";
+import type { MapObject, Obstacle, ObstacleKind, Polyline } from "../types";
 import { inner, mapImg } from "./elements";
 import { planImage, sync3D } from "./views";
 import { renderCandy } from "./candy";
 import { renderFun } from "./fun";
 import { sfx } from "../sound";
+import { showObstaclePhoto } from "../photos";
 
 const infoSvg = $<SVGSVGElement>("#map-info");
 const thingsEl = $("#map-things");
@@ -31,6 +32,8 @@ export interface ObstacleGroup {
   kind: ObstacleKind;
   count: number;
   title: string;
+  photoId: string | null;
+  ignored: boolean;
 }
 
 /** Merge obstacles within half a metre into one marker, so a wall of bumps doesn't pile up. */
@@ -52,12 +55,29 @@ export function groupObstacles(obstacles: Obstacle[], scale: number): ObstacleGr
     for (const i of items) counts.set(i.label, (counts.get(i.label) ?? 0) + 1);
     let title = [...counts].map(([label, n]) => (n > 1 ? `${label} ×${n}` : label)).join(", ");
     if (kind === "obstacle") title += ": something it found and steered around";
-    if (items.some((i) => i.photo)) title += " (photo in the Roborock app)";
-    return { x: xs / items.length, y: ys / items.length, kind, count: items.length, title };
+    const photoId = items.find((i) => i.photo_id)?.photo_id ?? null;
+    const ignored = items.every((i) => i.ignored);
+    if (photoId) title += ". Click to view the photo";
+    else if (items.some((i) => i.photo)) title += " (photo in the Roborock app)";
+    return { x: xs / items.length, y: ys / items.length, kind, count: items.length, title, photoId, ignored };
   });
 }
 
 const points = (line: Polyline) => line.map(([x, y]) => `${x},${y}`).join(" ");
+
+const LABELED = new Set(["furniture", "curtain", "threshold", "smart_threshold", "low_space", "erased", "cliff"]);
+
+function fixtureShape(obj: MapObject): string {
+  const tip = esc(obj.title || obj.label);
+  const cls = `fixture ${obj.kind}`;
+  let shape = "";
+  if (obj.points.length >= 3) shape = `<polygon class="${cls}" points="${points(obj.points)}"><title>${tip}</title></polygon>`;
+  else if (obj.points.length === 2) shape = `<polyline class="${cls}" points="${points(obj.points)}"><title>${tip}</title></polyline>`;
+  if (!shape || !LABELED.has(obj.kind)) return shape;
+  const x = obj.points.reduce((s, p) => s + p[0], 0) / obj.points.length;
+  const y = obj.points.reduce((s, p) => s + p[1], 0) / obj.points.length;
+  return `${shape}<text class="fixture-label" x="${x}" y="${y}" text-anchor="middle">${esc(obj.label)}</text>`;
+}
 
 /** Redraw everything over the floor. Call when the map or the layers change. */
 export function renderThings(): void {
@@ -65,6 +85,7 @@ export function renderThings(): void {
   if (!m) return;
   infoSvg.setAttribute("viewBox", `0 0 ${m.width} ${m.height}`);
   let svg = "";
+  for (const obj of m.objects ?? []) svg += fixtureShape(obj);
   // A hairline at half strength: dense criss-cross runs build up softly instead of
   // turning into a white blanket. Mopped stretches get a faint blue tint on top.
   for (const line of m.path ?? []) svg += `<polyline class="path" points="${points(line)}"/>`;
@@ -79,10 +100,12 @@ export function renderThings(): void {
   for (const line of m.goto_path ?? []) svg += `<polyline class="goto-route" points="${points(line)}"/>`;
   infoSvg.innerHTML = svg;
 
-  const marker = (cls: string, x: number, y: number, title: string, ic: string, count = 1) =>
-    `<span class="thing ${cls}" style="left:${pct(x, m.width)};top:${pct(y, m.height)}" title="${esc(title)}">${icon(ic)}${count > 1 ? `<b class="count">${count}</b>` : ""}</span>`;
+  const marker = (cls: string, x: number, y: number, title: string, ic: string, count = 1, photoId: string | null = null) => {
+    const photo = photoId ? ` data-photo="${esc(photoId)}" role="button" tabindex="0"` : "";
+    return `<span class="thing ${cls}"${photo} style="left:${pct(x, m.width)};top:${pct(y, m.height)}" title="${esc(title)}">${icon(ic)}${count > 1 ? `<b class="count">${count}</b>` : ""}</span>`;
+  };
   thingsEl.innerHTML =
-    groupObstacles(m.obstacles ?? [], m.scale).map((g) => marker(g.kind, g.x, g.y, g.title, OBSTACLE_ICON[g.kind], g.count)).join("") +
+    groupObstacles(m.obstacles ?? [], m.scale).map((g) => marker(`${g.kind}${g.ignored ? " ignored" : ""}`, g.x, g.y, g.title, OBSTACLE_ICON[g.kind], g.count, g.photoId)).join("") +
     (m.goto ? marker("goto", m.goto[0], m.goto[1], "Where the robot is heading", "target") : "");
 
   carpetsImg.src = carpetImage() || "data:,";
@@ -98,6 +121,7 @@ export function applyLayers(): void {
   inner.classList.toggle("hide-carpets", !l.carpets);
   inner.classList.toggle("hide-obstacles", !l.obstacles);
   inner.classList.toggle("hide-restrictions", !l.restrictions);
+  inner.classList.toggle("hide-fixtures", !l.fixtures);
   $$<HTMLInputElement>("#layers-pop [data-layer]").forEach((input) => {
     input.checked = l[input.dataset.layer as keyof Layers];
   });
@@ -193,4 +217,23 @@ pop.addEventListener("change", (e) => {
 
 document.addEventListener("click", (e) => {
   if (!pop.hidden && !closest(e.target, "#layers-pop, #layers-btn")) pop.hidden = true;
+});
+
+function photoFrom(target: EventTarget | null): string | null {
+  return closest<HTMLElement>(target, "[data-photo]")?.dataset.photo || null;
+}
+
+thingsEl.addEventListener("click", (e) => {
+  const id = photoFrom(e.target);
+  if (!id) return;
+  e.stopPropagation();
+  void showObstaclePhoto(id);
+});
+
+thingsEl.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const id = photoFrom(e.target);
+  if (!id) return;
+  e.preventDefault();
+  void showObstaclePhoto(id);
 });
