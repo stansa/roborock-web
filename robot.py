@@ -14,6 +14,7 @@ import dataclasses
 import errno
 import hashlib
 import json
+import re
 import logging
 import os
 import pickle
@@ -35,7 +36,7 @@ from roborock.const import (
     STRAINER_REPLACE_TIME,
 )
 from roborock.data import UserData
-from roborock.data.v1.v1_containers import CleanRecord, DnDTimer, NetworkInfo
+from roborock.data.v1.v1_containers import CleanRecord, DnDTimer, NetworkInfo, ValleyElectricityTimer
 from roborock.data.v1.v1_clean_modes import WashTowelModes
 from roborock.data.v1.v1_code_mappings import RoborockDockDustCollectionModeCode, RoborockStateCode
 from roborock.devices.device import RoborockDevice
@@ -51,9 +52,27 @@ from roborock.web_api import RoborockApiClient
 
 import roborock.mqtt.roborock_session as _mqtt_session
 
+from capabilities import capabilities_payload
+from compat.clean_modes import get_cleaning_mode_options_compat, install as install_smartplan_compat
 from history import Grid, History, Run, estimate_model, freshness, grid_from_map
 from suspects import pin_name, suspects
 from maprender import MapRenderer, RenderedMap
+from settings_codec import (
+    DRY_TIME_OPTIONS,
+    WASH_INTERVAL_OPTIONS,
+    carpet_boost_from_response,
+    carpet_clean_from_response,
+    carpet_code,
+    carpet_mode_update,
+    collision_from_response,
+    deep_carpet_from_response,
+    dryer_setting_payload,
+    smart_wash_update,
+    status_notices,
+    timers_from_response,
+)
+
+install_smartplan_compat()
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -312,10 +331,11 @@ class DeviceController:
         features = self._p.device_features
         dock = features.dock_features
         try:
-            cleaning_options = [m.value for m in s.cleaning_mode_options]
+            cleaning_options = [m.value for m in get_cleaning_mode_options_compat(features)]
             cleaning_mode = s.current_cleaning_mode_name
         except RoborockException:
             cleaning_options, cleaning_mode = [], None
+        caps = capabilities_payload(self.device, features)
 
         return {
             **self._identity(),
@@ -354,7 +374,23 @@ class DeviceController:
                 "clean_water": _name(s.clear_water_box_status),
                 "dirty_water": _name(s.dirty_water_box_status),
                 "dust_bag": _name(s.dust_bag_status),
+                # None when the dock status bits say this bottle is not on the robot.
+                "clean_fluid": _name(s.clean_fluid_status),
             },
+            "notices": status_notices(
+                is_locating=s.is_locating,
+                is_exploring=s.is_exploring,
+                water_shortage_status=s.water_shortage_status,
+                water_box_carriage_status=s.water_box_carriage_status,
+                unsave_map_reason=s.unsave_map_reason,
+                unsave_map_flag=s.unsave_map_flag,
+                state=s.state,
+                battery=s.battery,
+                charge_status=s.charge_status,
+                valley_electricity=_flag(features, "is_supported_valley_electricity"),
+            ),
+            "capabilities": caps,
+            "spot_supported": True,
         }
 
     # ---------- map ----------
@@ -689,18 +725,74 @@ class DeviceController:
                 return trait.is_on
             return run
 
-        async def carpet_boost():
+        async def carpet_mode():
             res = await p.command.send(RoborockCommand.GET_CARPET_MODE)
-            item = res[0] if isinstance(res, list) else res
-            return bool(item["enable"])
+            return carpet_boost_from_response(res)
+
+        async def carpet_clean():
+            res = await p.command.send(RoborockCommand.GET_CARPET_CLEAN_MODE)
+            flags = capabilities_payload(self.device, p.device_features)["features"]
+            return carpet_clean_from_response(res, flags)
+
+        async def carpet_deep():
+            res = await p.command.send(RoborockCommand.APP_GET_CARPET_DEEP_CLEAN_STATUS)
+            return deep_carpet_from_response(res)
+
+        async def collision_avoid():
+            mode_trait = getattr(p, "collision_avoidance_mode", None)
+            if mode_trait is not None:
+                await mode_trait.refresh()
+                mode = mode_trait.mode
+                name = None if mode is None or mode.name == "unknown" else mode.name
+                return {"enabled": name != "less_collision" if name else None, "value": name,
+                        "options": ["high_coverage", "less_collision"]}
+            trait = getattr(p, "collision_avoidance", None)
+            if trait is not None:
+                await trait.refresh()
+                return {"enabled": bool(trait.is_on)}
+            # The trait is missing when the capability flag is off. Ask anyway:
+            # a flag that is wrong should not hide a setting the robot answers.
+            res = await p.command.send(RoborockCommand.GET_COLLISION_AVOID_STATUS)
+            return collision_from_response(res)
+
+        async def offpeak():
+            t = getattr(p, "valley_electricity_timer", None)
+            if t is None:
+                return None
+            await t.refresh()
+            return {
+                "enabled": t.is_on,
+                "start": _hhmm(t.start_hour, t.start_minute) or "00:00",
+                "end": _hhmm(t.end_hour, t.end_minute) or "07:00",
+            }
+
+        async def schedules():
+            res = await p.command.send(RoborockCommand.GET_TIMER)
+            return timers_from_response(res)
 
         async def dust_mode():
             t = p.dust_collection_mode
             if t is None:
                 return None
             await t.refresh()
-            options = [m for m in RoborockDockDustCollectionModeCode if m.value >= 0]
+            options = list(t.dust_collection_mode_options)
+            if t.mode is not None and t.mode not in options and t.mode.value >= 0:
+                options.append(t.mode)
             return {"value": _name(t.mode), "options": [m.name for m in options]}
+
+        async def dust_frequency():
+            t = getattr(p, "dust_collection", None)
+            if t is None:
+                return None
+            await t.refresh()
+            options = list(t.frequency_options)
+            names = [m.name for m in options]
+            return {
+                "value": _name(t.status),
+                "options": names,
+                # off + one other step is the dock's on/off switch, not a strength.
+                "binary": names == ["off", "balanced"],
+            }
 
         async def wash_mode():
             t = p.wash_towel_mode
@@ -714,7 +806,11 @@ class DeviceController:
             if t is None:
                 return None
             await t.refresh()
-            return {"enabled": bool(t.smart_wash)}
+            return {
+                "enabled": bool(t.smart_wash),
+                "interval": t.wash_interval,
+                "interval_options": list(WASH_INTERVAL_OPTIONS),
+            }
 
         async def mop_dryer():
             t = p.mop_dryer
@@ -722,7 +818,11 @@ class DeviceController:
                 return None
             await t.refresh()
             dry_time = t.on.dry_time if t.on else None
-            return {"enabled": t.is_on, "dry_time": dry_time}
+            return {
+                "enabled": t.is_on,
+                "dry_time": dry_time,
+                "dry_time_options": list(DRY_TIME_OPTIONS),
+            }
 
         async def consumables():
             await p.consumables.refresh()
@@ -752,12 +852,34 @@ class DeviceController:
                 "last": last and {
                     "begin": last.begin, "end": last.end, "duration": last.duration,
                     "area": last.square_meter_area, "complete": bool(last.complete),
+                    "avoid_count": last.avoid_count, "wash_count": last.wash_count,
                 },
             }
 
         async def routines():
             items = await p.routines.get_routines()
             return [{"id": r.id, "name": r.name} for r in items]
+
+        async def room_modes():
+            t = getattr(p, "customize_clean_mode", None)
+            if t is None:
+                return None
+            await t.refresh()
+            rooms = []
+            for mode in t.modes or []:
+                rooms.append({
+                    "segment": mode.segment,
+                    "fan": mode.fan_power,
+                    "water": mode.water_box_mode,
+                    "mop": mode.mop_mode,
+                    "repeat": mode.repeat,
+                    "clean_then_mop": mode.clean_then_mop,
+                })
+            return {
+                "rooms": rooms,
+                "clean_then_mop": _flag(p.device_features, "is_clean_then_mop_mode_supported"),
+                "repeat": _flag(p.device_features, "is_custom_clean_mode_count_supported"),
+            }
 
         async def network():
             await p.network_info.refresh()
@@ -767,13 +889,18 @@ class DeviceController:
         keys = {
             "volume": volume, "dnd": dnd,
             "child_lock": switch(p.child_lock), "led": switch(p.led_status),
-            "flow_led": switch(p.flow_led_status), "carpet_boost": carpet_boost,
-            "dust_mode": dust_mode, "wash_mode": wash_mode, "smart_wash": smart_wash,
+            "flow_led": switch(p.flow_led_status),
+            "carpet_mode": carpet_mode, "carpet_clean": carpet_clean, "carpet_deep": carpet_deep,
+            "collision_avoid": collision_avoid, "offpeak": offpeak, "schedules": schedules,
+            "dust_mode": dust_mode, "dust_frequency": dust_frequency,
+            "wash_mode": wash_mode, "smart_wash": smart_wash,
             "mop_dryer": mop_dryer, "consumables": consumables, "summary": summary,
-            "routines": routines, "network": network,
+            "routines": routines, "room_modes": room_modes, "network": network,
         }
         results = await asyncio.gather(*(self._try(k, fn) for k, fn in keys.items()))
         out = dict(zip(keys, results))
+        carpet = out.get("carpet_mode") or {}
+        out["carpet_boost"] = carpet.get("enabled") if isinstance(carpet, dict) else None
         info = self.device.device_info
         out["device"] = {
             **self._identity(),
@@ -782,7 +909,25 @@ class DeviceController:
             "local": self.device.is_local_connected,
         }
         out["connected"] = self.device.is_connected
+        out["capabilities"] = capabilities_payload(self.device, p.device_features)
         return out
+
+    async def capabilities(self) -> dict[str, Any]:
+        return capabilities_payload(self.device, self._p.device_features)
+
+    async def obstacle_photo(self, photo_id: str) -> tuple[bytes, str]:
+        """Image bytes for one obstacle photo. The library parses the robot's photo block."""
+        photo_id = clean_photo_id(photo_id)
+        trait = getattr(self._p, "obstacle_photos", None)
+        if trait is None:
+            raise ValueError("This robot has no obstacle photos")
+        photo = await trait.get_photo(photo_id)
+        data = photo.image_content
+        if data.startswith(b"\x89PNG"):
+            return data, "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return data, "image/jpeg"
+        raise ValueError("That photo is not an image")
 
     # ---------- actions ----------
 
@@ -817,11 +962,29 @@ class DeviceController:
             case "spot":
                 await send(RoborockCommand.APP_SPOT)
             case "empty_bin":
-                await send(RoborockCommand.APP_START_COLLECT_DUST)
+                trait = getattr(p, "dust_collection", None)
+                if trait is not None:
+                    await trait.start_dust_collection()
+                else:
+                    await send(RoborockCommand.APP_START_COLLECT_DUST)
+            case "stop_empty":
+                trait = getattr(p, "dust_collection", None)
+                if trait is not None:
+                    await trait.stop_dust_collection()
+                else:
+                    await send(RoborockCommand.APP_STOP_COLLECT_DUST)
             case "wash_mop":
-                await send(RoborockCommand.APP_START_WASH)
+                trait = getattr(p, "wash_towel_mode", None)
+                if trait is not None:
+                    await trait.start_wash()
+                else:
+                    await send(RoborockCommand.APP_START_WASH)
             case "stop_wash":
-                await send(RoborockCommand.APP_STOP_WASH)
+                trait = getattr(p, "wash_towel_mode", None)
+                if trait is not None:
+                    await trait.stop_wash()
+                else:
+                    await send(RoborockCommand.APP_STOP_WASH)
             case "dry_start":
                 await send(RoborockCommand.APP_SET_DRYER_STATUS, {"status": 1})
             case "dry_stop":
@@ -879,14 +1042,66 @@ class DeviceController:
                 await self._switch(p.flow_led_status, params["on"])
             case "set_mop_dryer":
                 await self._switch(p.mop_dryer, params["on"])
+            case "set_mop_dryer_time":
+                t = p.mop_dryer
+                if t is None:
+                    raise ValueError("Mop drying is not supported by this dock")
+                dry_time = int(params["dry_time"])
+                current_time = t.on.dry_time if t.on else None
+                if dry_time not in DRY_TIME_OPTIONS and dry_time != current_time:
+                    raise ValueError("Unsupported drying duration")
+                await send(RoborockCommand.APP_SET_DRYER_SETTING, dryer_setting_payload(t, dry_time=dry_time))
             case "set_carpet_boost":
                 res = await send(RoborockCommand.GET_CARPET_MODE)
-                item = dict(res[0] if isinstance(res, list) else res)
-                item["enable"] = 1 if params["on"] else 0
-                await send(RoborockCommand.SET_CARPET_MODE, [item])
+                await send(RoborockCommand.SET_CARPET_MODE, carpet_mode_update(res, bool(params["on"])))
+            case "set_carpet_clean":
+                code = int(params["code"]) if "code" in params else carpet_code(str(params["value"]))
+                await send(RoborockCommand.SET_CARPET_CLEAN_MODE, {"carpet_clean_mode": code})
+            case "set_carpet_deep":
+                await send(RoborockCommand.APP_SET_CARPET_DEEP_CLEAN_STATUS, {"status": 1 if params["on"] else 0})
+            case "set_collision_avoid":
+                trait = getattr(p, "collision_avoidance", None)
+                if trait is not None:
+                    await self._switch(trait, bool(params["on"]))
+                else:
+                    await send(RoborockCommand.SET_COLLISION_AVOID_STATUS, {"status": 1 if params["on"] else 0})
+            case "set_collision_mode":
+                trait = getattr(p, "collision_avoidance_mode", None)
+                if trait is None:
+                    raise ValueError("This robot has no two-level obstacle avoidance")
+                from roborock.data import CollisionAvoidanceMode
+
+                await trait.set_collision_avoidance_mode(CollisionAvoidanceMode[str(params["value"])])
+            case "set_offpeak":
+                t = getattr(p, "valley_electricity_timer", None)
+                if t is None:
+                    raise ValueError("Off-peak charging is not supported by this robot")
+                if params.get("enabled"):
+                    sh, sm = (int(v) for v in params["start"].split(":"))
+                    eh, em = (int(v) for v in params["end"].split(":"))
+                    await t.set_timer(
+                        ValleyElectricityTimer(
+                            start_hour=sh, start_minute=sm, end_hour=eh, end_minute=em, enabled=1
+                        )
+                    )
+                else:
+                    await t.disable()
+            case "delete_schedule":
+                await send(RoborockCommand.DEL_TIMER, [params["id"]])
             case "set_dust_mode":
                 mode = RoborockDockDustCollectionModeCode[params["value"]]
-                await send(RoborockCommand.SET_DUST_COLLECTION_MODE, {"mode": mode.value})
+                trait = p.dust_collection_mode
+                if trait is not None:
+                    await trait.set_dust_collection_mode(mode)
+                else:
+                    await send(RoborockCommand.SET_DUST_COLLECTION_MODE, {"mode": mode.value})
+            case "set_dust_frequency":
+                trait = getattr(p, "dust_collection", None)
+                if trait is None:
+                    raise ValueError("Auto-empty is not supported by this dock")
+                from roborock.data import RoborockDockDustCollectionFrequencyCode
+
+                await trait.set_frequency(RoborockDockDustCollectionFrequencyCode[str(params["value"])])
             case "set_wash_mode":
                 if p.wash_towel_mode is None:
                     raise ValueError("Mop washing is not supported by this dock")
@@ -895,10 +1110,31 @@ class DeviceController:
                 t = p.smart_wash_params
                 if t is None:
                     raise ValueError("Mop washing is not supported by this dock")
-                smart = 1 if params["enabled"] else 0
-                # Keep the robot's own interval; only flip the smart switch.
-                await send(RoborockCommand.SET_SMART_WASH_PARAMS, {"smart_wash": smart, "wash_interval": t.wash_interval or 1200})
-                t.smart_wash = smart
+                payload = smart_wash_update(
+                    t.smart_wash,
+                    t.wash_interval,
+                    enabled=bool(params["enabled"]) if "enabled" in params else None,
+                    interval=int(params["interval"]) if "interval" in params else None,
+                )
+                await send(RoborockCommand.SET_SMART_WASH_PARAMS, payload)
+                t.smart_wash = payload["smart_wash"]
+                t.wash_interval = payload["wash_interval"]
+            case "set_room_mode":
+                t = getattr(p, "customize_clean_mode", None)
+                if t is None:
+                    raise ValueError("Per-room cleaning modes are not supported by this robot")
+                kwargs: dict[str, Any] = {}
+                if "fan" in params:
+                    kwargs["fan_power"] = int(params["fan"])
+                if "water" in params:
+                    kwargs["water_box_mode"] = int(params["water"])
+                if "mop" in params:
+                    kwargs["mop_mode"] = int(params["mop"])
+                if "repeat" in params:
+                    kwargs["repeat"] = int(params["repeat"])
+                if "clean_then_mop" in params:
+                    kwargs["clean_then_mop"] = bool(params["clean_then_mop"])
+                await t.set_segment_clean_mode(int(params["segment"]), **kwargs)
             case "reset_consumable":
                 await send(RoborockCommand.RESET_CONSUMABLE, [params["key"]])
             case "save_restrictions":
@@ -963,6 +1199,17 @@ class DeviceController:
         if self._map is None:
             raise ValueError("Map not loaded yet")
         return self._map
+
+
+_PHOTO_ID = re.compile(r"[A-Za-z0-9._:+-]{1,160}\Z")
+
+
+def clean_photo_id(value: str) -> str:
+    """Accept a map photo id. Reject anything that could be a path or a query."""
+    text = str(value).strip()
+    if not _PHOTO_ID.fullmatch(text):
+        raise ValueError("Unknown photo")
+    return text
 
 
 def _version(raw: bytes) -> str:
@@ -1299,6 +1546,7 @@ class RoborockService:
                 "duid": dev.duid,
                 "name": dev.name,
                 "model": dev.product.model,
+                "product": getattr(dev.product, "name", None),
                 "supported": dev.duid in self._controllers,
                 "connected": dev.is_connected,
             })

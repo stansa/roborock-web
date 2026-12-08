@@ -1,7 +1,9 @@
-"""A simulated Qrevo S for trying the UI without a robot (`--demo`).
+"""Two simulated robots for trying the UI without hardware (`--demo`).
 
-The map is built as a genuine Roborock map binary and goes through the same
-renderer as the real thing, so what you see here is what you get.
+`demo-qx-revo-max` stands in for a QX Revo Max (roborock.vacuum.a294).
+`demo-s7` stands in for an S7 (roborock.vacuum.a15). They are not dumps of
+the real robots. The map is built as a genuine Roborock map binary and goes
+through the same renderer as a live robot.
 """
 
 from __future__ import annotations
@@ -16,7 +18,8 @@ from typing import Any
 from history import History, Run, estimate_model, freshness, grid_from_lines
 from suspects import pin_name, suspects
 from maprender import MapRenderer, RenderedMap
-from robot import RoomNames, build_restriction_payload
+from robot import RoomNames, build_restriction_payload, clean_photo_id
+from settings_codec import status_notices
 
 W, H = 170, 124  # map size in 50mm blocks
 TOP, LEFT = 450, 440
@@ -54,6 +57,15 @@ PRESETS = {
     "custom": (106, 204, 302),
     "smart_mode": (110, 209, 306),
 }
+S7_PRESETS = {
+    "vacuum": (102, 200, 300),
+    "vac_and_mop": (102, 202, 300),
+    "mop": (105, 202, 300),
+    "custom": (106, 204, 302),
+}
+S7_FAN = [("quiet", 101), ("balanced", 102), ("turbo", 103), ("max", 104), ("off", 105), ("custom", 106)]
+S7_WATER = [("off", 200), ("mild", 201), ("standard", 202), ("intense", 203), ("custom", 204)]
+S7_MOP = [("standard", 300), ("deep", 301), ("custom", 302)]
 
 
 def _grid() -> bytearray:
@@ -149,6 +161,7 @@ def build_map(
     zones: list[tuple[int, int, int, int]] = (),  # type: ignore[assignment]
     goto: tuple[float, float] | None = None,
     goto_path: list[tuple[float, float]] = (),  # type: ignore[assignment]
+    fixtures: bool = False,
 ) -> bytes:
     blocks = [
         _block(1, b"", struct.pack("<ii", *_mm(CHARGER))),
@@ -174,10 +187,48 @@ def build_map(
         if len(goto_path) > 1:
             pts = b"".join(struct.pack("<hh", *_mm(p)) for p in goto_path)
             blocks.append(_block(5, struct.pack("<III", len(goto_path), 2, 0), pts))
+    if fixtures:
+        blocks.extend(_fixture_blocks())
     blocks.append(_block(8, b"", struct.pack("<iii", *_mm(robot), int(angle))))
     body = b"".join(blocks)
     header = b"rr" + struct.pack("<HIHHII", 20, 20 + len(body), 1, 0, 0, seq)
     return header + body
+
+
+def _furniture_record(rect: tuple[float, float, float, float], type_id: int, furniture_id: int) -> bytes:
+    """One 23-byte furniture record: four corners, then percent, type, subtype, edit, id."""
+    return struct.pack("<8HHBBBBB", *_rect_mm(*rect), 0, 86, type_id, 0, 0, furniture_id)
+
+
+def _curtain_record(rect: tuple[float, float, float, float]) -> bytes:
+    """One 20-byte curtain record: four corners, status, extra."""
+    return struct.pack("<10H", *_rect_mm(*rect), 1, 0)
+
+
+def _fixture_blocks() -> list[bytes]:
+    """Sample objects a Q-series map carries and the stock parser used to drop.
+
+    Positions match the sofa and island already painted into the floor, plus a
+    curtain and two thresholds on doorways. The byte layouts are the published
+    V1 ones (furniture 23 bytes, curtain 20 bytes, sills the same quad as a no-go).
+    """
+    furniture = b"".join((
+        _furniture_record((20, 46, 58, 54), 4, 1),  # sofa
+        _furniture_record((118, 22, 146, 30), 5, 2),  # kitchen island
+    ))
+    curtain = _curtain_record((90.4, 19, 93.6, 35))  # living room / kitchen doorway
+    sill = struct.pack("<8H", *_rect_mm(88, 60, 96, 63))  # hallway door
+    smart = struct.pack("<8H", *_rect_mm(40, 68, 55, 72))  # bedroom door
+    low = struct.pack("<I8H", 0, *_rect_mm(132, 54, 148, 64))
+    removed = struct.pack("<I8H", 0, *_rect_mm(150, 102, 164, 116))
+    return [
+        _block(25, struct.pack("<H", 2), furniture),
+        _block(59, struct.pack("<H", 1), curtain),
+        _block(28, struct.pack("<H", 1), sill),
+        _block(31, struct.pack("<H", 1), smart),
+        _block(52, struct.pack("<H", 1), low),
+        _block(47, struct.pack("<H", 1), removed),
+    ]
 
 
 def _room_of(p: tuple[float, float]) -> int | None:
@@ -343,16 +394,47 @@ def _history() -> tuple[History, list[tuple[float, float]]]:
     return history, last
 
 
+_SHOES_PNG: bytes | None = None
+
+
+def _shoes_png() -> bytes:
+    """A small stand-in image. The live robot sends a real photo block instead."""
+    global _SHOES_PNG
+    if _SHOES_PNG is None:
+        import io
+
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", (160, 120), (36, 24, 64))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle((28, 48, 132, 100), radius=16, fill=(245, 240, 232))
+        draw.ellipse((40, 28, 72, 62), fill=(245, 240, 232))
+        draw.ellipse((88, 28, 120, 62), fill=(245, 240, 232))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        _SHOES_PNG = buf.getvalue()
+    return _SHOES_PNG
+
+
 class DemoController:
-    def __init__(self) -> None:
-        self.duid = "demo-qrevo-s"
+    def __init__(self, profile: str = "qx") -> None:
+        self.profile = profile
+        qx = profile != "s7"
+        self.duid = "demo-qx-revo-max" if qx else "demo-s7"
+        self.label = "QX Revo Max (demo)" if qx else "S7 (demo)"
+        self.model = "roborock.vacuum.a294" if qx else "roborock.vacuum.a15"
+        self.product_name = "QX Revo Max" if qx else "S7"
+        self.presets = PRESETS if qx else S7_PRESETS
+        self.fan_options = FAN if qx else S7_FAN
+        self.water_options = WATER if qx else S7_WATER
+        self.mop_options = MOP if qx else S7_MOP
         self._renderer = MapRenderer()
         self._map: RenderedMap | None = None
         self._map_key: tuple | None = None
         self.state = "charging"
         self.battery = 100
         self.in_cleaning = "complete"
-        self.fan, self.water, self.mop = PRESETS["vac_and_mop"]
+        self.fan, self.water, self.mop = self.presets["vac_and_mop"]
         self.repeat = 1  # passes when cleaning everywhere
         self.pos = DOCKED_POS
         self.angle = 90.0
@@ -368,6 +450,14 @@ class DemoController:
         self._busy_until = 0.0
         self.clean_time = 0.0
         self.clean_area = 0.0
+        carpet = {
+            "enabled": True,
+            "current_integral": 450,
+            "current_high": 500,
+            "current_low": 400,
+            "stall_time": 10,
+            "raw": {"enable": 1, "current_integral": 450, "current_high": 500, "current_low": 400, "stall_time": 10},
+        }
         self.settings_state: dict[str, Any] = {
             "volume": 60,
             "dnd": {"enabled": True, "start": "22:00", "end": "08:00"},
@@ -375,11 +465,31 @@ class DemoController:
             "led": True,
             "flow_led": None,
             "carpet_boost": True,
-            "dust_mode": {"value": "balanced", "options": ["smart", "light", "balanced", "max"]},
-            "wash_mode": {"value": "balanced", "options": ["light", "balanced", "deep", "smart"]},
-            "smart_wash": {"enabled": True},
-            "mop_dryer": {"enabled": True, "dry_time": 10800},
+            "carpet_mode": carpet,
+            "schedules": [{"id": "morning", "enabled": True, "cron": "0 8 * * 1,2,3,4,5"}],
+            "room_modes": {
+                "rooms": [{"segment": 16, "fan": 103, "water": 203 if qx else 203, "mop": 301, "repeat": 2,
+                           "clean_then_mop": False}],
+                "clean_then_mop": qx,
+                "repeat": True,
+            },
         }
+        if qx:
+            self.settings_state.update({
+                "carpet_clean": {"code": 0, "value": "rise", "options": ["rise", "avoid", "ignore", "cross"]},
+                "carpet_deep": {"enabled": False},
+                "collision_avoid": {"enabled": True},
+                "offpeak": {"enabled": False, "start": "00:00", "end": "07:00"},
+                "dust_mode": {"value": "balanced", "options": ["smart", "light", "balanced", "max"]},
+                "dust_frequency": {"value": "balanced", "options": ["off", "balanced", "high"], "binary": False},
+                "wash_mode": {"value": "balanced", "options": ["light", "balanced", "deep", "smart"]},
+                "smart_wash": {"enabled": True, "interval": 1200, "interval_options": [600, 900, 1200, 1500, 1800]},
+                "mop_dryer": {
+                    "enabled": True, "dry_time": 10800, "dry_time_options": [7200, 10800, 14400],
+                    "on": {"cliff_on": 1, "cliff_off": 1, "count": 1, "dry_time": 10800, "dry_heating_film_time": 7200},
+                    "off": {"cliff_on": 1, "cliff_off": 1, "count": 1},
+                },
+            })
         # Editable map state (the real robot keeps this on its side).
         self.grid = bytearray(GRID)
         self.names = {rid: name for rid, (name, _) in ROOMS.items()}
@@ -519,6 +629,7 @@ class DemoController:
                 zones=[self.active_zone] if self.active_zone else [],
                 goto=self.goto_target,
                 goto_path=[self.pos, *self._route] if self.goto_target else [],
+                fixtures=self.profile != "s7",
             )
             self._map = self._renderer.render(raw)
             self._map_key = key
@@ -583,8 +694,9 @@ class DemoController:
             "error": "error",
         }.get(st, "cleaning")
         mode = self._mode_name()
+        qx = self.profile != "s7"
         return {
-            "duid": self.duid, "name": "Qrevo S (demo)", "model": "roborock.vacuum.a104", "product": "Qrevo S",
+            "duid": self.duid, "name": self.label, "model": self.model, "product": self.product_name,
             "connected": True, "local": True, "state": st, "phase": phase,
             "links": {"local": True, "cloud": True, "ip": "192.168.1.42"},
             "job": self.in_cleaning != "complete", "job_type": self.in_cleaning,
@@ -592,16 +704,25 @@ class DemoController:
             "clean_area": round(self.clean_area, 1), "clean_percent": None,
             "error": self.error, "dock_error": self.dock_error, "map_flag": 0,
             "mode": {
-                "cleaning": mode, "cleaning_options": list(PRESETS),
-                "fan": self.fan, "fan_options": [{"code": c, "name": n} for n, c in FAN],
-                "water": self.water, "water_options": [{"code": c, "name": n} for n, c in WATER],
-                "mop": self.mop, "mop_options": [{"code": c, "name": n} for n, c in MOP],
+                "cleaning": mode, "cleaning_options": list(self.presets),
+                "fan": self.fan, "fan_options": [{"code": c, "name": n} for n, c in self.fan_options],
+                "water": self.water, "water_options": [{"code": c, "name": n} for n, c in self.water_options],
+                "mop": self.mop, "mop_options": [{"code": c, "name": n} for n, c in self.mop_options],
                 "repeat": self.repeat,
             },
             "dock": {
-                "type": "qrevo_s_dock", "can_empty": True, "can_wash": True, "can_dry": True,
-                "drying": False, "clean_water": "okay", "dirty_water": "okay", "dust_bag": "okay",
+                "type": "qrevo_dock" if qx else "none",
+                "can_empty": qx, "can_wash": qx, "can_dry": qx,
+                "drying": False,
+                "clean_water": "okay" if qx else None,
+                "dirty_water": "okay" if qx else None,
+                "dust_bag": "okay" if qx else None,
+                # The QX stand-in reports a cleaning-solution bottle. The S7 does not.
+                "clean_fluid": "okay" if qx else None,
             },
+            "notices": status_notices(valley_electricity=qx),
+            "capabilities": self.capabilities(),
+            "spot_supported": True,
         }
 
     async def map(self, since: str | None = None, img: str | None = None) -> dict[str, Any]:
@@ -612,8 +733,21 @@ class DemoController:
         if since and since == version:
             return {"available": True, "version": version, "unchanged": True}
         payload = m.as_payload(names, self.names, images=img != m.image_version)
+        # The demo map binary has no photo block. Tag the shoes marker so the viewer
+        # can be tried without inventing a protocol frame.
+        for item in payload.get("obstacles") or []:
+            if item.get("label") == "Shoes":
+                item["photo"] = True
+                item["photo_id"] = "demo-shoes"
+                break
         payload.update(available=True, maps=[{"flag": 0, "name": "Home"}], current_map=0)
         return payload
+
+    async def obstacle_photo(self, photo_id: str) -> tuple[bytes, str]:
+        photo_id = clean_photo_id(photo_id)
+        if photo_id != "demo-shoes":
+            raise ValueError("Unknown photo")
+        return _shoes_png(), "image/png"
 
     async def estimates(self) -> dict[str, Any]:
         return estimate_model(self.history)
@@ -661,7 +795,10 @@ class DemoController:
             "dust_collection_work_times": ("Dust bag", 90, "uses"),
         }
         cons = []
+        dock_parts = {"strainer_work_times", "cleaning_brush_work_times", "dust_collection_work_times"}
         for key, used in self.consumables.items():
+            if self.profile == "s7" and key in dock_parts:
+                continue
             name, limit, unit = limits[key]
             left = max(0, limit - used)
             cons.append({"key": key, "name": name, "unit": unit, "used": used, "limit": limit, "left": left,
@@ -672,13 +809,67 @@ class DemoController:
             "summary": {
                 "total_time": 412 * 3600, "total_area": 3184.5, "count": 157, "dust_collections": 61,
                 "last": {"begin": int(time.time()) - 86400, "end": int(time.time()) - 86400 + 2900,
-                         "duration": 2900, "area": 61.2, "complete": True},
+                         "duration": 2900, "area": 61.2, "complete": True,
+                         "avoid_count": 4, "wash_count": 2 if self.profile != "s7" else None},
             },
             "routines": [{"id": 1, "name": "After dinner"}, {"id": 2, "name": "Kitchen quick mop"}],
             "network": {"ip": "192.168.1.42", "ssid": "Home", "rssi": -52},
-            "device": {"duid": self.duid, "name": "Qrevo S (demo)", "model": "roborock.vacuum.a104",
-                       "product": "Qrevo S", "firmware": "02.18.52", "serial": "DEMO0000000000", "local": True},
+            "device": {"duid": self.duid, "name": self.label, "model": self.model,
+                       "product": self.product_name, "firmware": "02.18.52", "serial": "DEMO0000000000", "local": True},
+            "connected": True,
+            "capabilities": self.capabilities(),
         }
+
+    def capabilities(self) -> dict[str, Any]:
+        from types import SimpleNamespace
+
+        from capabilities import capabilities_payload
+
+        qx = self.profile != "s7"
+        flags = {
+            "is_smart_clean_mode_set_supported": qx,
+            "is_water_slide_mode_supported": qx,
+            "is_support_water_mode": True,
+            "is_pure_clean_mop_supported": True,
+            "is_customized_clean_supported": True,
+            "is_clean_route_setting_supported": True,
+            "is_clean_count_setting_supported": True,
+            "is_max_plus_mode_supported": qx,
+            "is_carpet_supported": qx,
+            "is_carpet_deep_clean_supported": qx,
+            "is_supported_drying": qx,
+            "is_dust_collection_setting_supported": qx,
+            "is_collect_dust_mode_supported": qx,
+            "is_supported_valley_electricity": qx,
+            "is_set_child_supported": True,
+            "is_led_status_switch_supported": True,
+            "is_flow_led_setting_supported": False,
+            "is_avoid_collision_supported": qx,
+            "is_two_gears_no_collision_supported": False,
+            "is_multi_floor_supported": True,
+            "is_support_backup_map": qx,
+            "is_hot_wash_towel_supported": False,
+            "is_clean_then_mop_mode_supported": qx,
+            "is_custom_clean_mode_count_supported": True,
+            "is_mop_shake_module_supported": not qx,
+            "is_auto_collection_2_supported": qx,
+            "is_room_name_supported": True,
+            "is_mop_forbidden_supported": True,
+        }
+        features = SimpleNamespace(**flags, dock_features=SimpleNamespace(
+            is_collectable=qx, is_washable=qx, is_dryable=qx,
+        ))
+        device = SimpleNamespace(
+            duid=self.duid, name=self.label,
+            product=SimpleNamespace(model=self.model, name=self.product_name),
+        )
+        return capabilities_payload(device, features)
+
+    def _need(self, key: str) -> Any:
+        value = self.settings_state.get(key)
+        if value is None:
+            raise ValueError("Not supported by this robot")
+        return value
 
     async def action(self, name: str, params: dict[str, Any]) -> dict[str, Any]:
         self._tick()
@@ -720,32 +911,138 @@ class DemoController:
             case "set_repeat":
                 self._set_passes(params["repeat"])
             case "set_cleaning_mode":
-                self.fan, self.water, self.mop = PRESETS[params["mode"]]
+                if params["mode"] not in self.presets:
+                    raise ValueError("Not supported by this robot")
+                self.fan, self.water, self.mop = self.presets[params["mode"]]
             case "set_fan":
                 self.fan = int(params["code"])
             case "set_water":
                 self.water = int(params["code"])
             case "set_mop":
                 self.mop = int(params["code"])
-            case "empty_bin":
-                self.state, self._busy_until = "emptying_the_bin", time.monotonic() + 6
-            case "wash_mop":
-                self.state, self._busy_until = "washing_the_mop", time.monotonic() + 8
+            case "empty_bin" | "stop_empty" | "wash_mop" | "stop_wash" | "dry_start" | "dry_stop":
+                if self.profile == "s7":
+                    raise ValueError("Not supported by this robot")
+                if name == "empty_bin":
+                    self.state, self._busy_until = "emptying_the_bin", time.monotonic() + 6
+                elif name == "wash_mop":
+                    self.state, self._busy_until = "washing_the_mop", time.monotonic() + 8
+                elif name in ("stop_empty", "stop_wash"):
+                    self.state, self._busy_until = "charging", 0.0
             case "set_volume":
                 s["volume"] = int(params["value"])
             case "set_dnd":
                 s["dnd"] = {"enabled": bool(params.get("enabled")), "start": params.get("start", "22:00"),
                             "end": params.get("end", "08:00")}
             case "set_child_lock" | "set_led" | "set_carpet_boost":
-                s[name.removeprefix("set_")] = bool(params["on"])
+                key = name.removeprefix("set_")
+                if s.get(key) is None:
+                    raise ValueError("Not supported by this robot")
+                s[key] = bool(params["on"])
+                if key == "carpet_boost" and isinstance(s.get("carpet_mode"), dict):
+                    from settings_codec import carpet_mode_update
+
+                    updated = carpet_mode_update(
+                        s["carpet_mode"].get("raw") or s["carpet_mode"], bool(params["on"])
+                    )[0]
+                    mode = s["carpet_mode"]
+                    mode["raw"] = updated
+                    mode["enabled"] = bool(updated.get("enable"))
+                    for field in ("current_integral", "current_high", "current_low", "stall_time"):
+                        if field in updated:
+                            mode[field] = updated[field]
+                    s[key] = mode["enabled"]
             case "set_mop_dryer":
-                s["mop_dryer"]["enabled"] = bool(params["on"])
+                self._need("mop_dryer")["enabled"] = bool(params["on"])
+            case "set_mop_dryer_time":
+                dryer = self._need("mop_dryer")
+                from types import SimpleNamespace
+
+                from settings_codec import DRY_TIME_OPTIONS, dryer_setting_payload
+
+                dry_time = int(params["dry_time"])
+                if dry_time not in DRY_TIME_OPTIONS and dry_time != dryer.get("dry_time"):
+                    raise ValueError("Unsupported drying duration")
+                payload = dryer_setting_payload(
+                    SimpleNamespace(
+                        status=1 if dryer["enabled"] else 0,
+                        on=SimpleNamespace(**dryer["on"]),
+                        off=SimpleNamespace(**dryer["off"]),
+                    ),
+                    dry_time=dry_time,
+                )
+                dryer["dry_time"] = payload["on"]["dry_time"]
+                dryer["on"] = payload["on"]
+                dryer["enabled"] = payload["status"] == 1
             case "set_dust_mode":
-                s["dust_mode"]["value"] = params["value"]
+                dust = self._need("dust_mode")
+                if params["value"] not in dust["options"]:
+                    raise ValueError("Unsupported auto-empty mode")
+                dust["value"] = params["value"]
+            case "set_dust_frequency":
+                freq = self._need("dust_frequency")
+                if params["value"] not in freq["options"]:
+                    raise ValueError("Unsupported auto-empty frequency")
+                freq["value"] = params["value"]
             case "set_wash_mode":
-                s["wash_mode"]["value"] = params["value"]
+                wash = self._need("wash_mode")
+                if params["value"] not in wash["options"]:
+                    raise ValueError("Unsupported mop-wash mode")
+                wash["value"] = params["value"]
             case "set_smart_wash":
-                s["smart_wash"]["enabled"] = bool(params["enabled"])
+                from settings_codec import smart_wash_update
+
+                wash = self._need("smart_wash")
+                payload = smart_wash_update(
+                    wash["enabled"], wash.get("interval"),
+                    enabled=bool(params["enabled"]) if "enabled" in params else None,
+                    interval=int(params["interval"]) if "interval" in params else None,
+                )
+                wash["enabled"] = bool(payload["smart_wash"])
+                wash["interval"] = payload["wash_interval"]
+            case "set_carpet_clean":
+                clean = self._need("carpet_clean")
+                from settings_codec import CARPET_CODE, carpet_code
+
+                code = int(params["code"]) if "code" in params else carpet_code(str(params["value"]))
+                names = {n: c for n, c in CARPET_CODE.items()}
+                if code not in names.values():
+                    raise ValueError("Unsupported carpet mode")
+                clean["code"] = code
+                clean["value"] = next(name for name, number in names.items() if number == code)
+            case "set_carpet_deep":
+                self._need("carpet_deep")["enabled"] = bool(params["on"])
+            case "set_collision_avoid":
+                self._need("collision_avoid")["enabled"] = bool(params["on"])
+            case "set_offpeak":
+                window = self._need("offpeak")
+                window["enabled"] = bool(params.get("enabled"))
+                if params.get("start"):
+                    window["start"] = params["start"]
+                if params.get("end"):
+                    window["end"] = params["end"]
+            case "delete_schedule":
+                schedules = self._need("schedules")
+                s["schedules"] = [item for item in schedules if str(item["id"]) != str(params["id"])]
+            case "set_room_mode":
+                table = self._need("room_modes")
+                segment = int(params["segment"])
+                rooms = table["rooms"]
+                current = next((room for room in rooms if room["segment"] == segment), None)
+                if current is None and not all(k in params for k in ("fan", "water", "mop")):
+                    raise ValueError("fan, water and mop are required for a new room")
+                entry = dict(current or {"segment": segment, "repeat": 1, "clean_then_mop": False})
+                for key in ("fan", "water", "mop", "repeat"):
+                    if key in params:
+                        entry[key] = int(params[key])
+                if "clean_then_mop" in params:
+                    if not table.get("clean_then_mop"):
+                        raise ValueError("Not supported by this robot")
+                    entry["clean_then_mop"] = bool(params["clean_then_mop"])
+                if current is None:
+                    rooms.append(entry)
+                else:
+                    current.update(entry)
             case "save_restrictions":
                 self._require_editable()
                 payload = build_restriction_payload(params.get("items", []))
@@ -780,8 +1077,7 @@ class DemoController:
                 self.error = self.dock_error = None
                 if self.state == "error":
                     self.state = "paused" if self._route else "idle"
-            case "locate" | "test_volume" | "run_routine" | "dry_start" | "dry_stop" | "spot" \
-                    | "stop_wash" | "select_map":
+            case "locate" | "test_volume" | "run_routine" | "spot" | "select_map":
                 pass
             case _:
                 raise ValueError(f"Unknown action: {name}")
@@ -792,7 +1088,7 @@ class DemoService:
     demo = True
 
     def __init__(self) -> None:
-        self._ctrl = DemoController()
+        self._ctrls = {"demo-qx-revo-max": DemoController("qx"), "demo-s7": DemoController("s7")}
 
     async def start(self) -> None:
         pass
@@ -817,10 +1113,14 @@ class DemoService:
         pass
 
     async def devices(self) -> list[dict[str, Any]]:
-        return [{"duid": self._ctrl.duid, "name": "Qrevo S (demo)", "model": "roborock.vacuum.a104",
-                 "supported": True, "connected": True}]
+        return [
+            {"duid": ctrl.duid, "name": ctrl.label, "model": ctrl.model, "product": ctrl.product_name,
+             "supported": True, "connected": True}
+            for ctrl in self._ctrls.values()
+        ]
 
     async def controller(self, duid: str) -> DemoController:
-        if duid != self._ctrl.duid:
-            raise KeyError(duid)
-        return self._ctrl
+        try:
+            return self._ctrls[duid]
+        except KeyError:
+            raise KeyError(duid) from None

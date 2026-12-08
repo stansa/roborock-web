@@ -1,8 +1,8 @@
 {
   "name": "roborock-web",
   "private": true,
-  "version": "0.1.0",
-  "description": "Local web app for controlling a Roborock vacuum (UI sources)",
+  "version": "2.0.0",
+  "description": "Local web app for controlling a Roborock vacuum (V2)",
   "type": "module",
   "scripts": {
     "build": "esbuild web/main.ts --bundle --splitting --format=esm --target=es2020 --sourcemap --minify --outdir=static/.dist-new && node -e \"const fs=require('fs');fs.rmSync('static/dist',{recursive:true,force:true});fs.renameSync('static/.dist-new','static/dist')\"",
