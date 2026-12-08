@@ -1,6 +1,6 @@
 // Name your rooms: while any room is still called "Room 16", a gentle card above the map offers
 // to name them. Its panel lists the rooms with a box each; focusing one picks that room on the
-// map so you can see which it is. With the AI assistant set up, Claude can suggest names from
+// map so you can see which it is. With the AI assistant set up, it can suggest names from
 // each room's size, shape, carpet, neighbours and the dock. Nothing is saved until Save.
 
 import { api, devicePath } from "./api";

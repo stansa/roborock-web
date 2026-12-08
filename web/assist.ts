@@ -1,5 +1,5 @@
 // AI assistant: a ⌘K palette that turns a plain request into robot steps (nothing moves until
-// Run), "Explain" for past runs, and the Settings card for the Anthropic API key.
+// Run), "Explain" for past runs, and the Settings card for the API key.
 
 import { api, devicePath } from "./api";
 import { $opt, closest, esc, errorMessage, icon, toast } from "./dom";
@@ -15,12 +15,22 @@ interface Plan {
   say: string;
   actions: Step[];
 }
+interface AiProvider {
+  id: string;
+  label: string;
+  model: string;
+  needs_base_url: boolean;
+}
 interface AiState {
   configured: boolean;
   source: string | null;
+  provider: string | null;
+  model: string | null;
+  base_url: string | null;
+  providers: AiProvider[];
 }
 
-const NOT_SET_UP = "Add your Anthropic API key in Settings → AI assistant";
+const NOT_SET_UP = "Add an API key in Settings → AI assistant";
 let ai: AiState | null = null;
 let plan: Plan | null = null;
 let busy = false;
@@ -226,25 +236,55 @@ export async function renderAiCard(): Promise<void> {
     el.innerHTML = `<p class="muted">${esc(errorMessage(e))}</p>`;
     return;
   }
-  const where = st.source === "settings" ? "Using the key saved here" : st.source === "environment" ? "Using ANTHROPIC_API_KEY" : st.source === "profile" ? "Using your Anthropic login" : "Not set up";
-  el.innerHTML = `<div class="ai-status ${st.configured ? "ok" : ""}">${icon(st.configured ? "check" : "info", "i tiny")}${where}</div>
+  const chosen = st.providers.find((p) => p.id === st.provider);
+  const where = !st.configured
+    ? "Not set up"
+    : st.source === "profile"
+      ? "Using your Anthropic login"
+      : st.source === "environment"
+        ? `Using the ${chosen?.label ?? "saved"} key from the environment`
+        : `Using the ${chosen?.label ?? "saved"} key saved here`;
+  const providerId = st.provider ?? "xai";
+  const options = st.providers
+    .map((p) => `<option value="${esc(p.id)}" ${p.id === providerId ? "selected" : ""}>${esc(p.label)}</option>`)
+    .join("");
+  const showBase = st.providers.find((p) => p.id === providerId)?.needs_base_url === true;
+  el.innerHTML = `<div class="ai-status ${st.configured ? "ok" : ""}">${icon(st.configured ? "check" : "info", "i tiny")}${esc(where)}</div>
     <form class="ai-key" id="ai-key-form">
-      <input type="password" id="ai-key" autocomplete="off" placeholder="${st.source === "settings" ? "••••••••" : "Anthropic API key"}" aria-label="Anthropic API key">
-      <button class="btn-soft" type="submit">Save</button>
-      ${st.source === "settings" ? `<button class="btn-soft danger" type="button" data-ai="remove-key">Remove</button>` : ""}
+      <label class="ai-field">Provider<select id="ai-provider" class="field">${options}</select></label>
+      <label class="ai-field">Model<input id="ai-model" class="field" value="${esc(st.model ?? st.providers.find((p) => p.id === providerId)?.model ?? "")}" autocomplete="off" spellcheck="false"></label>
+      <label class="ai-field" id="ai-base-field" ${showBase ? "" : "hidden"}>API address<input id="ai-base" class="field" value="${esc(st.base_url ?? "")}" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false"></label>
+      <label class="ai-field">API key<input type="password" id="ai-key" class="field" autocomplete="off" placeholder="${st.source === "settings" ? "••••••••  leave blank to keep it" : "API key"}" aria-label="API key"></label>
+      <div class="ai-key-actions"><button class="btn-soft" type="submit">Save</button>
+      ${st.source === "settings" ? `<button class="btn-soft danger" type="button" data-ai="remove-key">Remove</button>` : ""}</div>
     </form>
-    <div class="note">Press ⌘K (Ctrl+K) or Ask on the map. Your requests, room names and cleaning history go to Anthropic when you use AI.</div>`;
+    <div class="note">Press ⌘K (Ctrl+K) or Ask on the map. Your request, room names and cleaning history go to the provider you pick. The key stays on this computer.</div>`;
+  $opt("#ai-provider")!.addEventListener("change", () => {
+    const id = $opt<HTMLSelectElement>("#ai-provider")!.value;
+    const spec = st.providers.find((p) => p.id === id);
+    const model = $opt<HTMLInputElement>("#ai-model")!;
+    const known = new Set(st.providers.map((p) => p.model).filter(Boolean));
+    if (!model.value.trim() || known.has(model.value.trim())) model.value = spec?.model ?? "";
+    $opt("#ai-base-field")!.hidden = !spec?.needs_base_url;
+  });
   $opt("#ai-key-form")!.addEventListener("submit", (e) => {
     e.preventDefault();
     const key = $opt<HTMLInputElement>("#ai-key")!.value.trim();
-    if (key) void saveKey(key);
+    if (!key && st.source !== "settings") {
+      toast("Paste an API key", true);
+      return;
+    }
+    void saveSettings(key, !key);
   });
 }
 
-async function saveKey(key: string): Promise<void> {
+async function saveSettings(key: string, keepKey: boolean): Promise<void> {
+  const provider = $opt<HTMLSelectElement>("#ai-provider")?.value ?? "xai";
+  const model = $opt<HTMLInputElement>("#ai-model")?.value.trim() ?? "";
+  const base_url = $opt<HTMLInputElement>("#ai-base")?.value.trim() ?? "";
   try {
-    ai = await api<AiState>("/api/ai/key", { method: "POST", body: { key } });
-    toast(key ? "Key saved" : "Key removed");
+    ai = await api<AiState>("/api/ai/key", { method: "POST", body: { key, provider, model, base_url, keep_key: keepKey } });
+    toast(key || keepKey ? "Saved" : "Key removed");
   } catch (e) {
     toast(errorMessage(e), true);
   }
@@ -273,7 +313,7 @@ export function initAssist(): void {
       case "run": return void runPlan(b);
       case "mic": return listen();
       case "explain": return void explain(b);
-      case "remove-key": return void saveKey("");
+      case "remove-key": return void saveSettings("", false);
     }
   });
 }

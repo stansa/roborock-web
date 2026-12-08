@@ -25,6 +25,8 @@ export const OPT_LABEL: Record<string, string> = {
   standard: "Standard", high: "High", intense: "Intense", extreme: "Extreme", min: "Min", slight: "Slight",
   moderate: "Moderate", deep: "Deep", deep_plus: "Deep+", fast: "Fast", light: "Light", smart: "Smart",
   super_deep: "Extra deep",
+  rise: "Rise", avoid: "Avoid", ignore: "Ignore", cross: "Cross",
+  high_coverage: "Sensitive", less_collision: "Less bumping",
 };
 
 // Modes picked through the cleaning-mode switch rather than the chips.
@@ -39,7 +41,8 @@ export const TANK_WARN: Record<string, string> = {
 export const DONE: Record<string, string> = {
   start: "Starting a full clean", clean_rooms: "Cleaning the selected rooms", clean_zone: "Zone cleaning started",
   goto: "On its way", pause: "Paused", resume: "Resuming", stop: "Stopped", dock: "Heading back to the dock",
-  locate: "Playing the locator sound", empty_bin: "Emptying the dust bin", wash_mop: "Washing the mop",
+  locate: "Playing the locator sound", spot: "Spot cleaning", empty_bin: "Emptying the dust bin", stop_empty: "Stopped emptying",
+  wash_mop: "Washing the mop", stop_wash: "Stopped washing",
   dry_start: "Drying the mop", dry_stop: "Stopped drying", resolve_error: "Marked as resolved",
   reset_consumable: "Reset", run_routine: "Routine started", test_volume: "Playing a test sound",
 };

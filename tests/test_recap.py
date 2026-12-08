@@ -128,8 +128,11 @@ def fake_client(text, stop="end_turn", calls=None):
 
 @pytest.fixture()
 def app(tmp_path, monkeypatch):
-    monkeypatch.setattr(ai, "KEY_FILE", tmp_path / "anthropic.json")
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(ai, "KEY_FILE", tmp_path / "ai.json")
+    monkeypatch.setattr(ai, "LEGACY_KEY_FILE", tmp_path / "anthropic.json")
+    monkeypatch.setattr(ai, "_anthropic_profile", lambda: False)
+    for name in ("ANTHROPIC_API_KEY", "XAI_API_KEY", "OPENAI_API_KEY", "AI_API_KEY", "AI_BASE_URL", "AI_MODEL"):
+        monkeypatch.delenv(name, raising=False)
     with TestClient(demo_app(), base_url="http://localhost") as c:
         yield c
 
@@ -149,6 +152,7 @@ def test_room_facts():
 
 
 def test_name_rooms_route(app, monkeypatch):
+    ai.save_settings("anthropic", "sk-ant-test", None, None)
     calls = []
     answer = json.dumps({"rooms": [
         {"id": KITCHEN, "name": "  Cosy   kitchen "},
@@ -170,6 +174,7 @@ def test_name_rooms_route(app, monkeypatch):
 
 
 def test_name_rooms_refusal(app, monkeypatch):
+    ai.save_settings("anthropic", "sk-ant-test", None, None)
     monkeypatch.setattr(ai, "make_client", lambda: fake_client("", stop="refusal"))
     duid = app.get("/api/devices").json()[0]["duid"]
     assert app.post(f"/api/devices/{duid}/ai/name-rooms").status_code == 422

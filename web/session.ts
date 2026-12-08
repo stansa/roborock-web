@@ -240,7 +240,7 @@ async function loadDevices(): Promise<void> {
   S.duid = supported.some((d) => d.duid === saved) ? saved : supported[0].duid;
   const sel = $<HTMLSelectElement>("#device-select");
   if (supported.length > 1) {
-    sel.innerHTML = supported.map((d) => `<option value="${esc(d.duid)}">${esc(d.name)}</option>`).join("");
+    sel.innerHTML = supported.map((d) => `<option value="${esc(d.duid)}">${esc(d.name)}${d.product ? ` · ${esc(d.product)}` : ""}</option>`).join("");
     sel.value = S.duid ?? "";
     sel.hidden = false;
     $("#robot-name").hidden = true;

@@ -37,6 +37,14 @@ export interface DockStatus {
   clean_water: string | null;
   dirty_water: string | null;
   dust_bag: string | null;
+  /** Set only when the dock status reports a cleaning-solution bottle. */
+  clean_fluid?: string | null;
+}
+
+export interface StatusNotice {
+  code: string;
+  level: "info" | "warn";
+  text: string;
 }
 
 // When the robot can't be reached yet, only the identity fields and a message arrive.
@@ -62,6 +70,9 @@ export interface Status {
   map_flag?: number | null;
   mode?: CleaningModes;
   dock?: DockStatus;
+  notices?: StatusNotice[];
+  capabilities?: Capabilities;
+  spot_supported?: boolean;
 }
 
 export interface Room extends Point {
@@ -100,6 +111,18 @@ export interface Obstacle extends Point {
   kind: ObstacleKind;
   label: string;
   photo: boolean;
+  photo_id?: string | null;
+  ignored?: boolean;
+}
+
+/** A furniture piece, curtain, threshold or other object read from the map. */
+export interface MapObject {
+  kind: string;
+  label: string;
+  title: string;
+  points: Polyline;
+  type?: number;
+  id?: number;
 }
 
 export interface MapPayload {
@@ -125,6 +148,7 @@ export interface MapPayload {
   mop_path?: Polyline[];
   obstacles?: Obstacle[];
   no_carpet?: Polyline[];
+  objects?: MapObject[]; // furniture, curtains, thresholds, removed areas, …
   zones?: [number, number, number, number][]; // zones being cleaned right now
   goto?: [number, number] | null;
   goto_path?: Polyline[];
@@ -152,6 +176,7 @@ export interface Device {
   duid: string;
   name: string;
   model: string;
+  product?: string | null;
   supported: boolean;
   connected: boolean;
 }
@@ -159,6 +184,71 @@ export interface Device {
 export interface Choice {
   value: string | null;
   options: string[];
+}
+
+export interface CarpetMode {
+  enabled: boolean;
+  current_integral?: number | null;
+  current_high?: number | null;
+  current_low?: number | null;
+  stall_time?: number | null;
+}
+
+export interface NamedChoice {
+  value: string | null;
+  options: string[];
+  code?: number;
+  binary?: boolean;
+  enabled?: boolean;
+}
+
+export interface TimedWindow {
+  enabled: boolean;
+  start: string;
+  end: string;
+}
+
+export interface SmartWash {
+  enabled: boolean;
+  interval?: number | null;
+  interval_options?: number[];
+}
+
+export interface MopDryer {
+  enabled: boolean;
+  dry_time?: number | null;
+  dry_time_options?: number[];
+}
+
+export interface ScheduleItem {
+  id: string | number;
+  enabled: boolean;
+  cron?: string | null;
+}
+
+export interface RoomMode {
+  segment: number;
+  fan?: number | null;
+  water?: number | null;
+  mop?: number | null;
+  repeat?: number | null;
+  clean_then_mop?: boolean | null;
+}
+
+export interface RoomModes {
+  rooms: RoomMode[];
+  clean_then_mop?: boolean;
+  repeat?: boolean;
+}
+
+export interface Capabilities {
+  model?: string | null;
+  product?: string | null;
+  name?: string | null;
+  features: Record<string, boolean>;
+  features_all?: Record<string, boolean>;
+  dock?: Record<string, boolean>;
+  smartplan?: { device: boolean; water_slide: boolean; offered: boolean };
 }
 
 export interface Consumable {
@@ -271,17 +361,34 @@ export interface Settings {
   led?: boolean | null;
   flow_led?: boolean | null;
   carpet_boost?: boolean | null;
+  carpet_mode?: CarpetMode | null;
+  carpet_clean?: NamedChoice | null;
+  carpet_deep?: { enabled: boolean } | null;
+  collision_avoid?: NamedChoice | null;
+  offpeak?: TimedWindow | null;
+  schedules?: ScheduleItem[] | null;
   dust_mode?: Choice | null;
+  dust_frequency?: NamedChoice | null;
   wash_mode?: Choice | null;
-  smart_wash?: { enabled: boolean } | null;
-  mop_dryer?: { enabled: boolean; dry_time?: number | null } | null;
+  smart_wash?: SmartWash | null;
+  mop_dryer?: MopDryer | null;
+  room_modes?: RoomModes | null;
+  capabilities?: Capabilities;
   consumables?: Consumable[] | null;
   summary?: {
     total_time?: number | null;
     total_area?: number | null;
     count?: number | null;
     dust_collections?: number | null;
-    last?: { begin?: number | null; end?: number | null; duration?: number | null; area?: number | null; complete: boolean } | null;
+    last?: {
+      begin?: number | null;
+      end?: number | null;
+      duration?: number | null;
+      area?: number | null;
+      complete: boolean;
+      avoid_count?: number | null;
+      wash_count?: number | null;
+    } | null;
   } | null;
   routines?: { id: number; name: string }[] | null;
   network?: { ip?: string | null; ssid?: string | null; rssi?: number | null } | null;
