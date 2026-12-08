@@ -408,9 +408,10 @@ export function renderEditFoot(): void {
       : ed.tool === "no_mop" ? "Drag to draw a no-mop zone. The robot vacuums there but won't mop."
       : it ? `${RESTRICTION_LABEL[it.type]} selected. Drag to move it${canResize(it) ? ", drag the dots to resize" : ""}, or delete it.`
       : "Click a wall or zone to change it, or pick a tool to add one.";
-    const warn = m.no_carpet_zones
-      ? `<div class="edit-warn">${icon("alert")}This map also has no-carpet zones from the Roborock app. Saving here may remove them.</div>`
-      : "";
+    const notes: string[] = [];
+    if (m.no_carpet_zones) notes.push("This map also has no-carpet zones from the Roborock app. Saving here may remove them.");
+    if ((m.objects ?? []).length) notes.push("Furniture, curtains and thresholds are shown on the map. Moving them is still done in the Roborock app. This save only sends walls and zones.");
+    const warn = notes.map((text) => `<div class="edit-warn">${icon("alert")}${text}</div>`).join("");
     foot.innerHTML = `${warn}<span class="hint">${hint}</span>
       <div class="foot-actions">
         <span class="budget" title="The robot stores at most ${EDIT_LIMIT} corner points: a wall uses 2, a zone uses 4">${pointsUsed(ed.items)}/${EDIT_LIMIT} points</span>
