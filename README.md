@@ -46,7 +46,7 @@ From this directory:
 ./start.command --demo     # QX Revo Max and S7 stand-ins, no account
 ```
 
-macOS can also start it by double-clicking **`start.command`**. The first run creates `.venv`, installs `requirements.txt`, and builds the interface. The app opens at http://localhost:8765.
+macOS can also start it by double-clicking **`start.command`**. If a fresh clone says permission denied, run `chmod +x start.command` once. The first run creates `.venv`, installs `requirements.txt`, and builds the interface. The app opens at http://localhost:8765.
 
 `start.command` stops with an explanation if `node` is on `PATH` but does not start. (On Windows, run it under WSL; that hasn't been tested.)
 
