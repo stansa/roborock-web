@@ -27,6 +27,8 @@ from vacuum_map_parser_base.config.size import Size, Sizes
 from vacuum_map_parser_base.map_data import MapData, Point
 from vacuum_map_parser_roborock.map_data_parser import RoborockMapDataParser
 
+from mapblocks import parse_map_objects
+
 SCALE = 4
 MM_PER_PIXEL = 50  # Roborock map pixels are 50mm
 CLEAR = (0, 0, 0, 0)
@@ -209,7 +211,7 @@ class MapRenderer:
             robot_room=base.vacuum_room,
             restrictions=_restrictions(base),
             no_carpet_zones=len(base.no_carpet_areas or []),
-            things=_things(base),
+            things=_things(base, raw),
             top=dims.top,
             left=dims.left,
             img_height=dims.height,
@@ -278,7 +280,7 @@ OBSTACLE_KINDS = {
 }
 
 
-def _things(map_data: MapData) -> dict[str, Any]:
+def _things(map_data: MapData, raw: bytes) -> dict[str, Any]:
     """Everything worth drawing on top of the floor, in base-image pixels."""
     assert map_data.image is not None
     dims = map_data.image.dimensions
@@ -302,14 +304,23 @@ def _things(map_data: MapData) -> dict[str, Any]:
 
     obstacles = []
     seen: set[tuple[int, int]] = set()
-    for o in [*(map_data.obstacles or []), *(map_data.obstacles_with_photo or [])]:
+    reported = [(o, False) for o in (*(map_data.obstacles or []), *(map_data.obstacles_with_photo or []))]
+    ignored = [(o, True) for o in (*(map_data.ignored_obstacles or []), *(map_data.ignored_obstacles_with_photo or []))]
+    for o, is_ignored in (*reported, *ignored):
         q = px(o)
         key = (round(q[0]), round(q[1]))
         if key in seen:
             continue
         seen.add(key)
         kind, label = OBSTACLE_KINDS.get(o.details.description or "", ("obstacle", "Obstacle"))
-        obstacles.append({"x": q[0], "y": q[1], "kind": kind, "label": label, "photo": bool(o.details.photo_name)})
+        if is_ignored:
+            label = f"{label} (ignored)"
+        photo_id = getattr(o.details, "photo_name", None) or None
+        obstacles.append({
+            "x": q[0], "y": q[1], "kind": kind, "label": label,
+            "photo": bool(photo_id), "photo_id": str(photo_id) if photo_id else None,
+            "ignored": is_ignored,
+        })
 
     def area(a: Any) -> list[list[float]]:
         return [px(Point(x, y)) for x, y in zip(a.as_list()[::2], a.as_list()[1::2])]
@@ -322,7 +333,20 @@ def _things(map_data: MapData) -> dict[str, Any]:
         "zones": [[*px(Point(z.x0, z.y0)), *px(Point(z.x1, z.y1))] for z in map_data.zones or []],
         "goto": px(map_data.goto) if map_data.goto else None,
         "goto_path": segments(map_data.predicted_path),
+        "objects": _map_objects(raw, px),
     }
+
+
+def _map_objects(raw: bytes, px) -> list[dict[str, Any]]:
+    """Furniture, curtains, thresholds and the other blocks the stock parser skips."""
+    out = []
+    for obj in parse_map_objects(raw):
+        mm = obj["mm"]
+        points = [px(Point(x, y)) for x, y in zip(mm[::2], mm[1::2])]
+        if len(points) < 2:
+            continue
+        out.append({k: v for k, v in obj.items() if k != "mm"} | {"points": points})
+    return out
 
 
 def _room_info(mask: Image.Image) -> dict[int, dict[str, float]]:

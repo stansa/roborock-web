@@ -1,10 +1,12 @@
-# Roborock web
+# Roborock web V2
 
-A calm web app for your Roborock robot vacuum that runs on your own computer. It's built for a big screen, with a live map you can pan, zoom and turn in 3D, and it works on a phone too.
+A local web app for Roborock vacuums, built so it can be tried as a fork of [sakerrr/roborock-web](https://github.com/sakerrr/roborock-web). V2 keeps the V1 map, history, routines and controls, and it shows settings the robot already reports: SmartPlan when `is_smart_clean_mode_set_supported` is on, carpet behavior, dock wash and dry intervals, off-peak charging, obstacle avoidance, schedules, and per-room modes. A control stays hidden when this robot's flags or replies do not include it. Commands that python-roborock names but does not document are not sent.
+
+Install, launch, and migration steps for macOS 27 are in [MIGRATION.md](MIGRATION.md). What each of the two robots can do is in [FEATURE_COMPATIBILITY.md](FEATURE_COMPATIBILITY.md). Privacy is in [SECURITY_AUDIT.md](SECURITY_AUDIT.md). What is still unproven on hardware is in [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
 
 ![The app with the demo robot: status, cleaning mode, the dock and the main buttons on the left, the live map on the right](docs/screenshot.png)
 
-Try it without a robot or an account: `./start.command --demo`.
+Try it without a robot or an account: `./start.command --demo`. The demo has two robots, a QX Revo Max profile and an S7 profile, so dock and SmartPlan controls do not leak from one to the other.
 
 - **One screen**: the robot's status, cleaning mode, the dock and the main buttons sit in one panel beside the map, so on a laptop nothing you need is below the fold. It's light by default; Dark and Auto (follows your Mac) are on the theme button and in Settings → Appearance.
 - **Live map** with room names, the robot and the dock. It updates every few seconds while the robot cleans.
@@ -14,17 +16,18 @@ Try it without a robot or an account: `./start.command --demo`.
 - **What the robot saw**: carpets, obstacles it spotted (cables, shoes, pet mess…), where it mopped, and its route, on every view.
 - **Edit the map**: invisible walls, no-go and no-mop zones, and merging, splitting or renaming rooms.
 - **Start / pause / resume / stop / dock / locate**.
-- **Cleaning mode**: Vacuum, Vac & Mop, Mop or Custom (SmartPlan is hidden; turn it back on in Settings → Appearance). You can also set suction, water flow and mop route.
-- **Dock**: empty the bin, wash the mop, dry the mop, and see tank and dust bag warnings.
-- **Settings**: volume, do not disturb, child lock, status light, carpet boost, auto-empty mode, mop wash mode, smart mop washing, auto drying.
+- **Cleaning mode**: Vacuum, Vac & Mop, Mop, Custom, and SmartPlan when this robot reports `is_smart_clean_mode_set_supported`. Suction, water flow and mop route stay available in the simple modes.
+- **Dock**: empty the bin, wash the mop, dry the mop, and see tank, dust bag, and cleaning-solution warnings. The solution tank appears only when the robot reports that bottle. While charging is paused for off-peak hours, the status line says so. Low water, a mop that is off the robot, locating, mapping, and an unsaved map show up only when the robot reports them.
+- **Settings**: volume, do not disturb, child lock, status light, obstacle avoidance, carpet boost, carpet behavior, deep carpet cleaning, off-peak charging, schedules (view and delete), auto-empty frequency and power, mop wash mode, smart mop-wash interval, mop-drying duration, and per-room modes. A row appears only when that robot returns the setting.
 - **Maintenance** (brush, filter and sensor life, with reset), **routines**, **cleaning history**, and device info.
 
 It talks to the robot through [python-roborock](https://github.com/python-roborock/python-roborock), the same library Home Assistant uses. It goes over your local network when it can and through the Roborock cloud otherwise.
 
 ## Which robots work
 
-- **Tested:** Roborock Qrevo S.
-- **Should work:** other Roborock vacuums that use Roborock's main ("V1") protocol, which is most of them: the S5, S6, S7 and S8 series, the Q5, Q7 and Q8 series, and the Qrevo family. Features your model or dock doesn't have (mop washing, drying, auto-empty, cleaning count…) are hidden.
+- **This install is aimed at:** Roborock QX Revo Max (`roborock.vacuum.a294`, Costco RRE0QUI) and Roborock S7 (`roborock.vacuum.a15`). V2 has not been run against either robot in this workspace. See [FEATURE_COMPATIBILITY.md](FEATURE_COMPATIBILITY.md).
+- **Upstream V1 was tried on:** Roborock Qrevo S.
+- **Should work:** other Roborock vacuums that use Roborock's main ("V1") protocol: the S5, S6, S7 and S8 series, the Q5, Q7 and Q8 series, and the Qrevo family. Features your model or dock doesn't have are hidden from the device's own flags and replies, not from a model-name list.
 - **Doesn't work:**
   - Roborock models on the newer protocols: the Dyad and Zeo, and some recent Q-series models. They sign in, but are listed as not supported.
   - Robots added to **Mi Home / Xiaomi Home** instead of the Roborock app.
@@ -34,21 +37,18 @@ If you try it with another model, please open an issue saying whether it worked.
 
 ## Start
 
-You need Python 3.11+ (or [uv](https://docs.astral.sh/uv/)) and Node.js 18+.
+On this Mac the app is set up with Homebrew Python 3.14.10 and Node 26.14.0. Python 3.11 through 3.13 also work. `python-roborock` is pinned to 7.38.0. The automated tests passed on Python 3.14.10. Full steps are in [MIGRATION.md](MIGRATION.md).
+
+From this directory:
 
 ```bash
-git clone https://github.com/sakerrr/roborock-web.git
-cd roborock-web
+./start.command            # your robots
+./start.command --demo     # QX Revo Max and S7 stand-ins, no account
 ```
 
-macOS: double-click **`start.command`**. On macOS or Linux, from a terminal:
+macOS can also start it by double-clicking **`start.command`**. The first run creates `.venv`, installs `requirements.txt`, and builds the interface. The app opens at http://localhost:8765.
 
-```bash
-./start.command            # your robot
-./start.command --demo     # a simulated Qrevo S, no account needed
-```
-
-The first run sets up a Python environment and builds the interface. After that, the app opens at http://localhost:8765. (On Windows, run it under WSL; that hasn't been tested.)
+`start.command` stops with an explanation if `node` is on `PATH` but does not start. (On Windows, run it under WSL; that hasn't been tested.)
 
 Sign in with the email you use in the **Roborock app**. You'll get a one-time code by email, just like the app sends. Mi Home / Xiaomi Home accounts are not supported.
 
@@ -91,6 +91,7 @@ Every view shows what the robot reports with its map. Use the **Layers** button 
 - **Carpets**: hatched on the flat maps, slightly raised rugs in 3D.
 - **Obstacles it spotted**: cables, shoes, clothes, pet waste, pets and more. Hover for what it was; if the robot took a photo, it's in the Roborock app.
 - **Walls & zones**: invisible walls, no-go, no-mop and no-carpet zones.
+- **Furniture, curtains & thresholds**: the objects stored in the map itself (sofas, curtains, door sills, low spaces, removed areas). They appear when that map contains them. Moving them is still done in the Roborock app.
 - **Robot face**: the robot gets eyes and moods (busy, happy, sleepy at night, grumpy when the dock needs help, dizzy when stuck) and says a few words when something happens.
 - **Dust bunnies**: fluffy critters gather in rooms that are overdue for a clean, more the longer they wait, and go poof when the robot reaches them.
 - **Christmas**: snow over the map, twinkling lights round the home, a tree with presents by the dock, a Santa hat on the robot and candy canes in candy mode. On by itself from December to 6 January.
@@ -129,9 +130,9 @@ Rooms need 10 finished runs with a map before they can have suspects. Runs are c
 
 ## AI assistant (optional)
 
-Press **⌘K** (Ctrl+K) or **Ask** above the map and type, or say, what you want: "vacuum the kitchen and hallway twice", "send it home", "what got missed this week?". Claude (Opus 5.5) turns it into a plan using only the app's own actions, highlights the rooms on the map, and waits: **nothing moves until you press Run**. Each run in Freshness → Recent runs also gets an **Explain** link.
+Press **⌘K** (Ctrl+K) or **Ask** above the map and type, or say, what you want: "vacuum the kitchen and hallway twice", "send it home", "what got missed this week?". The assistant turns it into a plan using only the app's own actions, highlights the rooms on the map, and waits: **nothing moves until you press Run**. Each run in Freshness → Recent runs also gets an **Explain** link.
 
-It's off until you add an Anthropic API key in **Settings → AI assistant** (saved in `data/anthropic.json`, readable only by you), or have `ANTHROPIC_API_KEY` set. When you use it, your request, room names and cleaning history are sent to Anthropic. Everything else works without it.
+It's off until you add a key in **Settings → AI assistant**. Pick xAI (Grok), OpenAI, Anthropic, or any OpenAI-compatible address. The key is saved in `data/ai.json`, readable only by you. An older `data/anthropic.json` still works. `XAI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` in the environment works too. When you use it, your request, room names and cleaning history go to the provider you picked. Everything else works without it.
 
 ## Editing the map
 
@@ -160,7 +161,7 @@ If a map has no-carpet zones made in the Roborock app, the editor warns you: the
 - Your Roborock session token is stored in `data/session.json` (readable only by you). **Sign out** in Settings, or delete the `data/` folder, to remove it.
 - Cleaning history (for Freshness) is kept in `data/history-<robot>.json`. It never leaves your computer.
 - The last map is kept in `data/map-<robot>.json`, so the app can show it straight away after a restart (and while the robot is offline).
-- The app only talks to Roborock's servers and to your robot.
+- The app talks to Roborock's servers and to your robot. The page itself does not load Google Fonts or any other third-party stylesheet. The optional AI assistant is the only other network call, and only after you add a key.
 - By default it only listens on `localhost`. With `--host 0.0.0.0`, **anyone on your network can control the robot**. There's no password, so only do this on a network you trust.
 
 ## Good to know
@@ -181,6 +182,9 @@ If a map has no-carpet zones made in the Roborock app, the editor warns you: the
 The backend is Python (FastAPI + python-roborock). The interface is TypeScript in `web/`, which esbuild bundles into `static/dist/`.
 
 ```bash
+python3.14 -m venv .venv   # or python3.13
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
 npm install
 npm run dev        # rebuild on every change, then just reload the page
 npm run typecheck  # strict type check
@@ -195,10 +199,17 @@ Python changes need a server restart. If the app notices code changed since it s
 |---|---|
 | `server.py` | Web server and API |
 | `robot.py` | Login session and robot control (python-roborock) |
+| `compat/clean_modes.py` | In-process SmartPlan fix for python-roborock 7.38.0 |
+| `settings_codec.py` | Keeps unrelated fields when one setting changes |
+| `capabilities.py` | Device flags for the UI, not a model-name table |
+| `FEATURE_COMPATIBILITY.md` | QX Revo Max and S7, separately |
+| `SECURITY_AUDIT.md` | Credentials, network, and the AI opt-in |
+| `KNOWN_LIMITATIONS.md` | What still needs the robots, or a protocol |
+| `MIGRATION.md` | Install on macOS 27 and moving `data/` |
 | `maprender.py` | Turns the robot's raw map into a soft PNG, a room mask, and walls/zones for the editor |
 | `history.py` | Cleaning history: each run's coverage, and room freshness worked out from it |
 | `suspects.py` | Suspects: things that come and go on the floor, worked out from the same history |
-| `demo.py` | The simulated robot behind `--demo` |
+| `demo.py` | QX Revo Max and S7 stand-ins behind `--demo` |
 | `web/` | The interface in TypeScript: `main.ts` (start-up), `panels.ts` (the control panel: status, mode, dock and the main buttons), `session.ts` (sign-in, polling), `settings.ts`, `freshness.ts`, `suspects.ts`, `map/` (map, pan & zoom, editor, views, fit), `map3d.ts` (3D) |
 | `static/` | `index.html`, `styles.css`, and the built bundle in `dist/` |
 

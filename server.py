@@ -28,7 +28,7 @@ import uvicorn
 from ai import register_ai_routes
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from roborock.exceptions import RoborockException
 
@@ -206,6 +206,15 @@ def create_app(demo: bool) -> FastAPI:
     @app.get("/api/devices/{duid}/settings")
     async def settings(duid: str):
         return await (await ctrl(duid)).settings()
+
+    @app.get("/api/devices/{duid}/capabilities")
+    async def capabilities(duid: str):
+        return await (await ctrl(duid)).capabilities()
+
+    @app.get("/api/devices/{duid}/obstacle-photo/{photo_id}")
+    async def obstacle_photo(duid: str, photo_id: str):
+        data, media = await (await ctrl(duid)).obstacle_photo(photo_id)
+        return Response(content=data, media_type=media, headers={"Cache-Control": "private, max-age=300"})
 
     @app.get("/api/devices/{duid}/estimates")
     async def estimates(duid: str):

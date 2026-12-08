@@ -1,4 +1,4 @@
-python-roborock>=7.12,<8
+python-roborock==7.38.0
 fastapi>=0.115
 uvicorn[standard]>=0.30
-anthropic>=2,<3  # only for the optional AI assistant
+anthropic>=2,<3  # only when the AI assistant is set to Anthropic

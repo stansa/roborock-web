@@ -1,7 +1,10 @@
-"""AI assistant: turn plain requests into robot steps, and explain runs, with the Claude API.
+"""AI assistant: turn plain requests into robot steps, and explain runs.
 
-Claude only proposes steps. Every step is checked here against an allow-list and the robot's
+The model only proposes steps. Every step is checked here against an allow-list and the robot's
 real rooms and modes; nothing runs until the person presses Run in the browser.
+
+The key stays on this computer. Calls go to the provider chosen in Settings: xAI, OpenAI,
+Anthropic, or another service that speaks the OpenAI chat API.
 """
 
 from __future__ import annotations
@@ -11,8 +14,12 @@ import json
 import logging
 import os
 import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 from fastapi import Body, FastAPI, HTTPException
 
@@ -20,10 +27,21 @@ log = logging.getLogger(__name__)
 
 MODEL = "claude-opus-5-5"
 BETAS = ["server-side-fallback-2026-07-01"]
-KEY_FILE = Path(__file__).resolve().parent / "data" / "anthropic.json"
-NOT_SET_UP = "Add your Anthropic API key in Settings → AI assistant"
+KEY_FILE = Path(__file__).resolve().parent / "data" / "ai.json"
+LEGACY_KEY_FILE = Path(__file__).resolve().parent / "data" / "anthropic.json"
+NOT_SET_UP = "Add an API key in Settings → AI assistant"
+XAI_BASE = "https://api.x.ai/v1"
+OPENAI_BASE = "https://api.openai.com/v1"
 
-# Steps Claude may propose, with the params each one takes (see action() in robot.py / demo.py).
+# id, label, default model, where the key lives in the environment, which HTTP shape to use.
+PROVIDERS: dict[str, dict[str, str]] = {
+    "xai": {"label": "xAI", "model": "grok-4.7", "env": "XAI_API_KEY", "api": "responses", "base_url": XAI_BASE},
+    "openai": {"label": "OpenAI", "model": "gpt-4.1-mini", "env": "OPENAI_API_KEY", "api": "chat", "base_url": OPENAI_BASE},
+    "anthropic": {"label": "Anthropic", "model": "claude-opus-5-5", "env": "ANTHROPIC_API_KEY", "api": "anthropic", "base_url": ""},
+    "compatible": {"label": "OpenAI-compatible", "model": "", "env": "AI_API_KEY", "api": "chat", "base_url": ""},
+}
+
+# Steps the model may propose, with the params each one takes (see action() in robot.py / demo.py).
 ALLOWED: dict[str, tuple[str, ...]] = {
     "start": ("repeat",),
     "pause": (),
@@ -83,49 +101,292 @@ No headings, no lists, no jargon."""
 
 # ---------- credentials ----------
 
-def saved_key() -> str | None:
+@dataclass(frozen=True)
+class AiCredentials:
+    provider: str
+    key: str | None
+    model: str
+    base_url: str | None
+    source: str
+
+
+def _provider_public() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": pid,
+            "label": spec["label"],
+            "model": spec["model"],
+            "needs_base_url": pid == "compatible",
+        }
+        for pid, spec in PROVIDERS.items()
+    ]
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
     try:
-        key = json.loads(KEY_FILE.read_text()).get("api_key")
-    except (OSError, ValueError, AttributeError):
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
         return None
-    return key if isinstance(key, str) and key.strip() else None
+    return data if isinstance(data, dict) else None
 
 
-def save_key(key: str) -> None:
+def _stored() -> dict[str, Any] | None:
+    """The saved key file. A V1 file that only has api_key is an Anthropic key."""
+    data = _read_json(KEY_FILE)
+    legacy = False
+    if data is None:
+        data = _read_json(LEGACY_KEY_FILE)
+        legacy = data is not None
+    if not data:
+        return None
+    key = data.get("api_key")
+    if not isinstance(key, str) or not key.strip():
+        return None
+    provider = data.get("provider") or ("anthropic" if legacy or "provider" not in data else "")
+    if provider not in PROVIDERS:
+        provider = "anthropic"
+    return {"provider": provider, "api_key": key.strip(), "model": data.get("model") or "", "base_url": data.get("base_url") or ""}
+
+
+def saved_key() -> str | None:
+    stored = _stored()
+    return stored["api_key"] if stored else None
+
+
+def _clean_model(value: str | None, fallback: str) -> str:
+    text = (value or "").strip() or fallback
+    if not text:
+        raise HTTPException(400, "Type the model name for that API.")
+    if len(text) > 80 or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/-" for c in text):
+        raise HTTPException(400, "That model name isn't usable.")
+    return text
+
+
+def _clean_base_url(value: str | None) -> str:
+    text = (value or "").strip().rstrip("/")
+    parsed = urlparse(text)
+    host = (parsed.hostname or "").lower()
+    local = host in {"localhost", "127.0.0.1", "::1"}
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise HTTPException(400, "The API address should be a plain https URL.")
+    if parsed.scheme == "https" and host:
+        return text
+    if parsed.scheme == "http" and local:
+        return text
+    raise HTTPException(400, "The API address must be https, or http://localhost.")
+
+
+def save_settings(provider: str, key: str, model: str | None, base_url: str | None, *, keep_key: bool = False) -> None:
+    if provider not in PROVIDERS:
+        raise HTTPException(400, "Pick xAI, OpenAI, Anthropic, or an OpenAI-compatible API.")
+    spec = PROVIDERS[provider]
+    current = _stored()
     key = key.strip()
+    if not key and keep_key and current:
+        key = current["api_key"]
     if not key:
         KEY_FILE.unlink(missing_ok=True)
         return
+    model_text = _clean_model(model, spec["model"])
+    stored_url = ""
+    if provider == "compatible":
+        stored_url = _clean_base_url(base_url)
     KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump({"api_key": key}, f)
+        json.dump({"provider": provider, "api_key": key, "model": model_text, "base_url": stored_url}, f)
     os.chmod(KEY_FILE, 0o600)
 
 
-def key_source() -> str | None:
-    if saved_key():
-        return "settings"
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        return "environment"
-    if (Path.home() / ".config" / "anthropic").exists() or (Path.home() / ".anthropic").exists():
-        return "profile"
+def _anthropic_profile() -> bool:
+    return (Path.home() / ".config" / "anthropic").exists() or (Path.home() / ".anthropic").exists()
+
+
+def credentials() -> AiCredentials | None:
+    stored = _stored()
+    if stored:
+        spec = PROVIDERS[stored["provider"]]
+        base = stored["base_url"] or spec["base_url"] or None
+        model = stored["model"] or spec["model"]
+        if stored["provider"] == "compatible" and not base:
+            return None
+        return AiCredentials(stored["provider"], stored["api_key"], model, base, "settings")
+    for pid in ("xai", "openai", "anthropic"):
+        spec = PROVIDERS[pid]
+        env = os.environ.get(spec["env"], "").strip()
+        if env:
+            return AiCredentials(pid, env, spec["model"], spec["base_url"] or None, "environment")
+    custom_key = os.environ.get("AI_API_KEY", "").strip()
+    custom_url = os.environ.get("AI_BASE_URL", "").strip()
+    if custom_key and custom_url:
+        try:
+            base = _clean_base_url(custom_url)
+        except HTTPException:
+            return None
+        raw_model = os.environ.get("AI_MODEL", "").strip()
+        if not raw_model:
+            return None
+        try:
+            model = _clean_model(raw_model, "")
+        except HTTPException:
+            return None
+        return AiCredentials("compatible", custom_key, model, base, "environment")
+    if _anthropic_profile():
+        return AiCredentials("anthropic", None, MODEL, None, "profile")
     return None
+
+
+def key_source() -> str | None:
+    creds = credentials()
+    return creds.source if creds else None
+
+
+def _state() -> dict[str, Any]:
+    creds = credentials()
+    return {
+        "configured": creds is not None,
+        "source": creds.source if creds else None,
+        "provider": creds.provider if creds else None,
+        "model": creds.model if creds else None,
+        "base_url": creds.base_url if creds and creds.provider == "compatible" else None,
+        "providers": _provider_public(),
+    }
 
 
 def make_client() -> Any:
     import anthropic
 
-    key = saved_key()
+    creds = credentials()
+    key = creds.key if creds and creds.provider == "anthropic" else None
     try:
         return anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
     except Exception:  # no credentials anywhere
         raise HTTPException(400, NOT_SET_UP) from None
 
 
-# ---------- calling Claude ----------
+def _provider_error(provider: str, status: int) -> None:
+    label = PROVIDERS.get(provider, {}).get("label", "The AI service")
+    if status in (401, 403):
+        raise HTTPException(400, f"That {label} API key didn't work. Check it in Settings → AI assistant.")
+    if status == 429:
+        raise HTTPException(429, f"{label} is busy right now. Try again in a minute.")
+    log.warning("AI %s error %s", provider, status)
+    raise HTTPException(502, f"{label} couldn't answer just now. Try again in a bit.")
 
-def ask_claude(client: Any, system: str, prompt: str, effort: str, schema: dict | None = None) -> str:
+
+def _http_json(url: str, key: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as res:
+            raw = res.read()
+            status = res.status
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        status = exc.code
+    except urllib.error.URLError:
+        raise HTTPException(502, "Couldn't reach the AI service. Check your internet connection.") from None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        raise HTTPException(502, "The AI service returned something that wasn't JSON.") from None
+    return status, parsed if isinstance(parsed, dict) else {"_error": "not an object"}
+
+
+def _responses_text(payload: dict[str, Any]) -> str:
+    if isinstance(payload.get("output_text"), str) and payload["output_text"].strip():
+        return payload["output_text"]
+    parts: list[str] = []
+    for item in payload.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "refusal":
+            raise HTTPException(422, "The model can't help with that one.")
+        if item.get("type") != "message":
+            continue
+        for block in item.get("content") or []:
+            if isinstance(block, dict) and block.get("type") in ("output_text", "text") and block.get("text"):
+                parts.append(str(block["text"]))
+    if parts:
+        return "\n".join(parts)
+    reason = ((payload.get("incomplete_details") or {}) if isinstance(payload.get("incomplete_details"), dict) else {}).get("reason")
+    if reason in ("refusal", "content_filter"):
+        raise HTTPException(422, "The model can't help with that one.")
+    raise HTTPException(502, "The model returned an empty answer.")
+
+
+def _json_text(text: str) -> str:
+    """Drop a ```json fence if the model added one."""
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[-1]
+        fence = cleaned.rfind("```")
+        if fence != -1:
+            cleaned = cleaned[:fence]
+    return cleaned.strip()
+
+
+def _chat_text(payload: dict[str, Any]) -> str:
+    choices = payload.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        raise HTTPException(502, "The model returned an empty answer.")
+    message = choices[0].get("message") or {}
+    if message.get("refusal"):
+        raise HTTPException(422, "The model can't help with that one.")
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    if isinstance(content, list):
+        texts = [str(p.get("text")) for p in content if isinstance(p, dict) and p.get("text")]
+        if texts:
+            return "\n".join(texts)
+    raise HTTPException(502, "The model returned an empty answer.")
+
+
+def ask_responses(creds: AiCredentials, system: str, prompt: str, schema: dict | None, schema_name: str) -> str:
+    assert creds.key and creds.base_url
+    body: dict[str, Any] = {
+        "model": creds.model,
+        "input": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+    }
+    if schema:
+        body["text"] = {"format": {"type": "json_schema", "name": schema_name, "schema": schema, "strict": True}}
+    status, payload = _http_json(creds.base_url.rstrip("/") + "/responses", creds.key, body)
+    if status >= 400:
+        _provider_error(creds.provider, status)
+    return _responses_text(payload)
+
+
+def ask_chat(creds: AiCredentials, system: str, prompt: str, schema: dict | None, schema_name: str) -> str:
+    assert creds.key and creds.base_url
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+    body: dict[str, Any] = {"model": creds.model, "messages": messages}
+    if schema:
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": schema_name, "strict": True, "schema": schema},
+        }
+    status, payload = _http_json(creds.base_url.rstrip("/") + "/chat/completions", creds.key, body)
+    if status == 400 and schema:
+        # Some compatible servers reject json_schema. Ask again in plain JSON.
+        retry = {
+            "model": creds.model,
+            "messages": [
+                {"role": "system", "content": system + "\n\nReply with JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        status, payload = _http_json(creds.base_url.rstrip("/") + "/chat/completions", creds.key, retry)
+    if status >= 400:
+        _provider_error(creds.provider, status)
+    return _chat_text(payload)
+
+
+def ask_claude(client: Any, system: str, prompt: str, effort: str, schema: dict | None = None, model: str | None = None) -> str:
     import anthropic
 
     output_config: dict[str, Any] = {"effort": effort}
@@ -133,7 +394,7 @@ def ask_claude(client: Any, system: str, prompt: str, effort: str, schema: dict 
         output_config["format"] = {"type": "json_schema", "schema": schema}
     try:
         response = client.beta.messages.create(
-            model=MODEL,
+            model=model or MODEL,
             max_tokens=2000,
             system=system,
             messages=[{"role": "user", "content": prompt}],
@@ -142,19 +403,28 @@ def ask_claude(client: Any, system: str, prompt: str, effort: str, schema: dict 
             fallbacks="default",
         )
     except anthropic.AuthenticationError:
-        raise HTTPException(400, "Your Anthropic API key didn't work. Check it in Settings → AI assistant.") from None
+        raise HTTPException(400, "That Anthropic API key didn't work. Check it in Settings → AI assistant.") from None
     except anthropic.RateLimitError:
-        raise HTTPException(429, "Claude is busy right now. Try again in a minute.") from None
+        raise HTTPException(429, "Anthropic is busy right now. Try again in a minute.") from None
     except anthropic.APIStatusError as e:
-        log.warning("Claude API error %s", e.status_code)
-        raise HTTPException(502, "Claude couldn't answer just now. Try again in a bit.") from None
+        log.warning("Anthropic API error %s", e.status_code)
+        raise HTTPException(502, "Anthropic couldn't answer just now. Try again in a bit.") from None
     except anthropic.APIConnectionError:
-        raise HTTPException(502, "Couldn't reach Claude. Check your internet connection.") from None
+        raise HTTPException(502, "Couldn't reach Anthropic. Check your internet connection.") from None
     except TypeError:  # the SDK found no API key or login profile
         raise HTTPException(400, NOT_SET_UP) from None
     if response.stop_reason == "refusal":
-        raise HTTPException(422, "Claude can't help with that one.")
+        raise HTTPException(422, "The model can't help with that one.")
     return next((b.text for b in response.content if b.type == "text"), "")
+
+
+def complete(system: str, prompt: str, effort: str, schema: dict | None = None, schema_name: str = "answer") -> str:
+    creds = credentials()
+    if creds is None:
+        raise HTTPException(400, NOT_SET_UP)
+    if creds.provider == "anthropic":
+        return ask_claude(make_client(), system, prompt, effort, schema, model=creds.model)
+    return ask_responses(creds, system, prompt, schema, schema_name) if PROVIDERS[creds.provider]["api"] == "responses" else ask_chat(creds, system, prompt, schema, schema_name)
 
 
 # ---------- validation ----------
@@ -264,14 +534,19 @@ async def _context(c: Any) -> tuple[dict[str, Any], dict[str, Any], set[int]]:
 def register_ai_routes(app: FastAPI, get_controller: Callable[[str], Awaitable[Any]]) -> None:
     @app.get("/api/ai")
     async def ai_state():
-        src = key_source()
-        return {"configured": src is not None, "source": src}
+        return _state()
 
     @app.post("/api/ai/key")
-    async def ai_key(key: str = Body("", embed=True)):
-        save_key(key or "")
-        src = key_source()
-        return {"configured": src is not None, "source": src}
+    async def ai_key(body: dict[str, Any] = Body(...)):
+        provider = str(body.get("provider") or "xai")
+        save_settings(
+            provider,
+            str(body.get("key") or ""),
+            str(body.get("model") or "") or None,
+            str(body.get("base_url") or "") or None,
+            keep_key=bool(body.get("keep_key")),
+        )
+        return _state()
 
     @app.post("/api/devices/{duid}/ai/plan")
     async def ai_plan(duid: str, text: str = Body(..., embed=True)):
@@ -280,14 +555,12 @@ def register_ai_routes(app: FastAPI, get_controller: Callable[[str], Awaitable[A
             raise HTTPException(400, "Type what you'd like it to do")
         c = await get_controller(duid)
         ctx, status, rooms = await _context(c)
-        client = make_client()
         prompt = f"Context:\n{json.dumps(ctx)}\n\nRequest: {text}"
-        # Claude takes a few seconds: don't hold up the app's other requests meanwhile.
-        raw = await asyncio.to_thread(ask_claude, client, PLAN_SYSTEM, prompt, "low", PLAN_SCHEMA)
+        raw = await asyncio.to_thread(complete, PLAN_SYSTEM, prompt, "low", PLAN_SCHEMA, "plan")
         try:
-            data = json.loads(raw)
+            data = json.loads(_json_text(raw))
         except ValueError:
-            raise HTTPException(502, "Claude's answer didn't make sense. Try again.") from None
+            raise HTTPException(502, "The model's answer didn't make sense. Try again.") from None
         return {"say": str(data.get("say") or ""), "actions": validate_actions(data.get("actions"), rooms, status)}
 
     @app.post("/api/devices/{duid}/ai/explain")
@@ -313,7 +586,7 @@ def register_ai_routes(app: FastAPI, get_controller: Callable[[str], Awaitable[A
             }
             ask = "Explain this cleaning run."
         prompt = f"{ask}\n{json.dumps(what)}\n\nHome context:\n{json.dumps({'rooms': ctx['rooms'], 'status': ctx['status']})}"
-        say = await asyncio.to_thread(ask_claude, make_client(), EXPLAIN_SYSTEM, prompt, "medium")
+        say = await asyncio.to_thread(complete, EXPLAIN_SYSTEM, prompt, "medium", None, "explain")
         return {"say": say.strip()}
 
 
@@ -418,13 +691,12 @@ def register_name_rooms(app: FastAPI, get_controller: Callable[[str], Awaitable[
         if not m.get("available") or not m.get("rooms"):
             raise HTTPException(409, "There's no map yet. Let the robot finish a full clean first.")
         facts = await asyncio.to_thread(room_facts, m)
-        client = make_client()
         prompt = f"Rooms:\n{json.dumps(facts)}\n\nSuggest names for the rooms that don't have one."
-        raw = await asyncio.to_thread(ask_claude, client, NAMES_SYSTEM, prompt, "low", NAMES_SCHEMA)
+        raw = await asyncio.to_thread(complete, NAMES_SYSTEM, prompt, "low", NAMES_SCHEMA, "room_names")
         try:
-            data = json.loads(raw)
+            data = json.loads(_json_text(raw))
         except ValueError:
-            raise HTTPException(502, "Claude's answer didn't make sense. Try again.") from None
+            raise HTTPException(502, "The model's answer didn't make sense. Try again.") from None
         ids = {f["id"] for f in facts}
         names: dict[int, str] = {}
         for item in data.get("rooms") or [] if isinstance(data, dict) else []:
