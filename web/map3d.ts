@@ -10,6 +10,7 @@ import type { Box } from "./map/fit";
 import type { Layers, Pt } from "./state";
 import type { MapPayload, Mask, Point, Polyline, RestrictionType } from "./types";
 import { FunScene, type Fun3D } from "./fun3d";
+import { showObstaclePhoto } from "./photos";
 
 const WALL_H = 11; // 55 cm: low enough to see into rooms from most angles
 const FURNITURE_H = 6;
@@ -46,6 +47,7 @@ export interface Marker3D {
   title: string;
   icon: string;
   count?: number;
+  photoId?: string | null;
 }
 
 export interface Label3D {
@@ -157,7 +159,7 @@ export class Map3D {
   private raf = 0;
   private labels: (Label3D & { pos: THREE.Vector3 })[] = [];
   private markers: THREE.Vector3[] = [];
-  private layers: Layers = { path: true, carpets: true, obstacles: true, restrictions: true, candy: false, face: true, bunnies: false, winter: false, sound: false };
+  private layers: Layers = { path: true, carpets: true, obstacles: true, restrictions: true, fixtures: true, candy: false, face: true, bunnies: false, winter: false, sound: false };
 
   private readonly renderer: THREE.WebGLRenderer;
   private readonly labelsEl: HTMLDivElement;
@@ -181,6 +183,7 @@ export class Map3D {
   private readonly pathGroup = new THREE.Group();
   private readonly infoGroup = new THREE.Group();
   private readonly noCarpetGroup = new THREE.Group();
+  private readonly fixtureGroup = new THREE.Group();
   private readonly restrictions = new THREE.Group();
   private readonly accentMat = new THREE.MeshStandardMaterial({ color: 0x4c7df0, roughness: 0.4, emissive: 0x4c7df0, emissiveIntensity: 0.25 });
   private readonly robot: THREE.Group;
@@ -230,7 +233,7 @@ export class Map3D {
     this.selection.renderOrder = 1;
     this.scene.add(this.selection);
 
-    this.scene.add(this.restrictions, this.pathGroup, this.infoGroup, this.noCarpetGroup);
+    this.scene.add(this.restrictions, this.fixtureGroup, this.pathGroup, this.infoGroup, this.noCarpetGroup);
     this.robot = this.makeRobot();
     this.robot.visible = false;
     this.scene.add(this.robot);
@@ -423,7 +426,7 @@ export class Map3D {
 
   /** The cleaning path (and where it mopped), no-carpet zones, the zone being cleaned and the go-to route. */
   setThings(m: MapPayload, markers: Marker3D[]): void {
-    for (const group of [this.pathGroup, this.infoGroup, this.noCarpetGroup]) {
+    for (const group of [this.pathGroup, this.infoGroup, this.noCarpetGroup, this.fixtureGroup]) {
       for (const child of [...group.children]) {
         group.remove(child);
         if (child instanceof THREE.Mesh || child instanceof THREE.Line) child.geometry.dispose();
@@ -449,6 +452,15 @@ export class Map3D {
       group.add(area, edge);
     };
     for (const area of m.no_carpet ?? []) outline(world(area), 0xe0900f, 0.26, this.noCarpetGroup);
+    const fixtureColor: Record<string, number> = {
+      furniture: 0xc4a574, curtain: 0x7c6bb5, threshold: 0xe0a020, smart_threshold: 0xe0a020,
+      cliff: 0xc04545, low_space: 0x6b8cae, erased: 0x94a3b8, custom_carpet: 0xd4c4a8,
+      dirty: 0xa16207, missed: 0xdc2626,
+    };
+    for (const obj of m.objects ?? []) {
+      if (obj.points.length < 3) continue;
+      outline(world(obj.points), fixtureColor[obj.kind] ?? 0xc4a574, 0.34, this.fixtureGroup);
+    }
     const accent = new THREE.Color(css("--accent", "#4c7df0")).getHex();
     for (const [x0, y0, x1, y1] of m.zones ?? []) {
       outline(world([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]), accent, 0.14, this.infoGroup);
@@ -457,7 +469,10 @@ export class Map3D {
 
     this.markers = markers.map((k) => new THREE.Vector3(k.x / this.scale - this.W / 2, 1.5, k.y / this.scale - this.H / 2));
     this.markersEl.innerHTML = markers
-      .map((k) => `<span class="thing ${k.cls}" title="${esc(k.title)}"><svg class="i"><use href="#i-${k.icon}"/></svg>${(k.count ?? 1) > 1 ? `<b class="count">${k.count}</b>` : ""}</span>`)
+      .map((k) => {
+        const photo = k.photoId ? ` data-photo="${esc(k.photoId)}" role="button" tabindex="0"` : "";
+        return `<span class="thing ${k.cls}"${photo} title="${esc(k.title)}"><svg class="i"><use href="#i-${k.icon}"/></svg>${(k.count ?? 1) > 1 ? `<b class="count">${k.count}</b>` : ""}</span>`;
+      })
       .join("");
     this.setLayers(this.layers);
   }
@@ -468,6 +483,7 @@ export class Map3D {
     if (this.rugs) this.rugs.visible = l.carpets;
     this.restrictions.visible = l.restrictions;
     this.noCarpetGroup.visible = l.restrictions;
+    this.fixtureGroup.visible = l.fixtures;
     this.markersEl.hidden = !l.obstacles;
     this.requestRender();
   }
@@ -928,6 +944,20 @@ export class Map3D {
     this.labelsEl.addEventListener("click", (e) => {
       const b = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-room]") : null;
       if (b) this.hooks.onRoomClick(Number(b.dataset.room));
+    });
+    const openPhoto = (target: EventTarget | null): boolean => {
+      const photo = target instanceof Element ? target.closest<HTMLElement>("[data-photo]") : null;
+      const id = photo?.dataset.photo;
+      if (!id) return false;
+      void showObstaclePhoto(id);
+      return true;
+    };
+    this.markersEl.addEventListener("click", (e) => {
+      if (openPhoto(e.target)) e.stopPropagation();
+    });
+    this.markersEl.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      if (openPhoto(e.target)) e.preventDefault();
     });
   }
 

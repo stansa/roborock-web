@@ -131,7 +131,7 @@ function buildSteps(ai: boolean): Step[] {
     {
       icon: "spark",
       title: "Just ask",
-      text: `Press <kbd>${mac ? "⌘" : "Ctrl"} K</kbd> or <b>Ask</b> and say what you'd like, like “vacuum the kitchen twice”. Nothing moves until you press Run.${ai ? "" : " Add your Anthropic key in Settings → AI assistant to turn it on."}`,
+      text: `Press <kbd>${mac ? "⌘" : "Ctrl"} K</kbd> or <b>Ask</b> and say what you'd like, like “vacuum the kitchen twice”. Nothing moves until you press Run.${ai ? "" : " Add an API key in Settings → AI assistant to turn it on."}`,
       targets: () => [$opt('[data-ai="open"]')].filter(visible),
     },
     {

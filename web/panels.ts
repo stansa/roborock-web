@@ -46,7 +46,8 @@ export function setStatus(st: Status): void {
     S.jobRooms = null;
     drawSelection();
   }
-  $("#robot-name").innerHTML = `<span class="nm">${esc(st.name || "Robot")}</span>` + (S.auth?.demo ? `<span class="demo-badge">Demo</span>` : "");
+  const model = st.product || st.model || "";
+  $("#robot-name").innerHTML = `<span class="nm">${esc(st.name || "Robot")}</span>` + (S.auth?.demo ? `<span class="demo-badge">Demo</span>` : "") + (model ? `<span class="model">${esc(model)}</span>` : "");
   document.title = `${st.name || "Robot"} · ${STATE_LABEL[st.state ?? ""] || human(st.state) || "Roborock"}`;
   if (st.connected === false) setConn(false, "Offline");
   else setConn(true, st.local ? "Local network" : "Via Roborock cloud");
@@ -69,6 +70,7 @@ export function renderSkeletons(): void {
 
 function statusSub(st: Status): string {
   const mode = MODE_LABEL[st.mode?.cleaning ?? ""];
+  const offPeak = st.notices?.some((n) => n.code === "off_peak");
   switch (st.phase) {
     case "cleaning": {
       const room = S.map?.robot_room ? S.map.rooms.find((r) => r.id === S.map?.robot_room)?.name : undefined;
@@ -81,6 +83,7 @@ function statusSub(st: Status): string {
     case "dock":
       return "Busy at the dock";
     case "docked":
+      if (offPeak) return "Waiting for off-peak hours";
       return (st.battery ?? 0) >= 100 ? "On the dock, ready to go" : "On the dock";
     case "error":
       return st.error ? "It stopped and needs a hand" : human(st.state);
@@ -144,12 +147,14 @@ export function renderStatus(): void {
   const b = st.battery ?? 0;
   const C = 2 * Math.PI * 27;
   const ringCls = b <= 15 ? "crit" : b <= 30 ? "low" : "";
-  const charging = st.state === "charging";
+  const offPeak = st.notices?.some((n) => n.code === "off_peak");
+  const charging = st.state === "charging" && !offPeak;
+  const stateLabel = offPeak ? "Charging paused" : STATE_LABEL[st.state ?? ""] || human(st.state);
   const active = ["cleaning", "paused", "returning"].includes(st.phase ?? "") || st.job;
   let html = `
     <div class="status-top">
       <div style="min-width:0">
-        <div class="status-state">${esc(STATE_LABEL[st.state ?? ""] || human(st.state))}</div>
+        <div class="status-state">${esc(stateLabel)}</div>
         <div class="status-sub">${esc(statusSub(st))}</div>
       </div>
       <div class="battery" title="Battery ${b}%${charging ? ", charging" : ""}">
@@ -178,12 +183,17 @@ export function renderStatus(): void {
   }
   const d = st.dock;
   const warns = d
-    ? [d.can_wash ? d.clean_water : null, d.can_wash ? d.dirty_water : null, d.can_empty ? d.dust_bag : null].filter(
+    ? [d.can_wash ? d.clean_water : null, d.can_wash ? d.dirty_water : null, d.can_empty ? d.dust_bag : null, d.clean_fluid].filter(
         (v): v is string => !!v && v in TANK_WARN,
       )
     : [];
-  if (warns.length) {
-    html += `<div class="chips-row">${warns.map((w) => `<span class="pill-warn">${icon("alert")}${esc(TANK_WARN[w])}</span>`).join("")}</div>`;
+  const notices = st.notices ?? [];
+  if (warns.length || notices.length) {
+    const chips = [
+      ...warns.map((w) => `<span class="pill-warn">${icon("alert")}${esc(TANK_WARN[w])}</span>`),
+      ...notices.map((n) => `<span class="pill-${n.level === "warn" ? "warn" : "note"}">${icon(n.level === "warn" ? "alert" : "info")}${esc(n.text)}</span>`),
+    ];
+    html += `<div class="chips-row">${chips.join("")}</div>`;
   }
   el.innerHTML = html;
 }
@@ -262,6 +272,7 @@ export function renderActions(): void {
   const passAttr = passAct === "start" ? "data-home-passes" : "data-repeat";
   const showStop = !idle || st.job;
   const showDock = ph !== "docked" && ph !== "dock";
+  const showSpot = idle && st.spot_supported !== false;
   const est = idle ? estimateParts(jobAreaFor(p), options.length ? n : 1) : null;
   const passPicker = options.length
     ? `<div class="repeat" role="group" aria-labelledby="lbl-passes"><span class="label" id="lbl-passes">Passes</span><div class="seg small">${options.map((o) => `<button ${passAttr}="${o}" class="${o === n ? "active" : ""}" aria-pressed="${o === n}">${o}×</button>`).join("")}</div></div>`
@@ -278,6 +289,7 @@ export function renderActions(): void {
       <button class="btn-primary" id="primary-btn">${icon(p.icon)}<span>${esc(p.label)}</span></button>
       ${showStop ? side("stop", "stop", "Stop", "Stop") : ""}
       ${showDock ? side("dock", "home", "Dock", "Send to dock") : ""}
+      ${showSpot ? side("spot", "target", "Spot", "Clean the spot around the robot") : ""}
       ${side("locate", "bell", "Find", "Find my robot")}
     </div>`;
   const btn = $<HTMLButtonElement>("#primary-btn");
@@ -329,28 +341,6 @@ export async function doAction(action: string, params: Record<string, unknown> =
 
 /* ---------------- cleaning mode ---------------- */
 
-// SmartPlan is left out of the modes unless it's turned back on in Settings (remembered in this browser).
-const SMARTPLAN_KEY = "show-smartplan";
-let smartPlan = (() => {
-  try {
-    return localStorage.getItem(SMARTPLAN_KEY) === "1";
-  } catch {
-    return false;
-  }
-})();
-
-export const smartPlanShown = (): boolean => smartPlan;
-
-export function setSmartPlanShown(on: boolean): void {
-  smartPlan = on;
-  try {
-    localStorage.setItem(SMARTPLAN_KEY, on ? "1" : "0");
-  } catch {
-    // storage blocked: just for now
-  }
-  renderMode();
-}
-
 export function renderMode(): void {
   const m = S.status?.mode;
   if (!m) return;
@@ -359,8 +349,8 @@ export function renderMode(): void {
   const water = S.pending.water ?? m.water;
   const mop = S.pending.mop ?? m.mop;
   const hasModes = m.cleaning_options.length > 0;
-  // Still shown while the robot is in it (set from the phone, say), so the card never misstates the mode.
-  const modes = m.cleaning_options.filter((o) => o !== "smart_mode" || smartPlan || cur === o);
+  // SmartPlan is included only when this robot's capability flag says so.
+  const modes = m.cleaning_options;
   const simple = !["smart_mode", "custom"].includes(cur ?? "");
   const showFan = simple && cur !== "mop";
   const showWater = hasModes && simple && cur !== "vacuum" && m.water_options.length > 0;
@@ -418,10 +408,18 @@ export function renderDock(): void {
   const tank = (label: string, v: string | null) => `<span class="tank ${v && TANK_WARN[v] ? "bad" : ""}"><i></i>${label}</span>`;
   let tanks = "";
   if (d.can_wash) tanks += tank("Clean water", d.clean_water) + tank("Dirty water", d.dirty_water);
+  if (d.clean_fluid != null) tanks += tank("Cleaning solution", d.clean_fluid);
   if (d.can_empty) tanks += tank("Dust bag", d.dust_bag);
   const tiles: string[] = [];
-  if (d.can_empty) tiles.push(`<button class="dock-btn" data-act="empty_bin">${icon("trash")}<span>Empty bin</span></button>`);
-  if (d.can_wash) tiles.push(`<button class="dock-btn" data-act="wash_mop">${icon("waves")}<span>Wash mop</span></button>`);
+  const state = S.status?.state;
+  if (d.can_empty) {
+    const emptying = state === "emptying_the_bin";
+    tiles.push(`<button class="dock-btn${emptying ? " on" : ""}" data-act="${emptying ? "stop_empty" : "empty_bin"}">${icon("trash")}<span>${emptying ? "Stop empty" : "Empty bin"}</span></button>`);
+  }
+  if (d.can_wash) {
+    const washing = state === "washing_the_mop";
+    tiles.push(`<button class="dock-btn${washing ? " on" : ""}" data-act="${washing ? "stop_wash" : "wash_mop"}">${icon("waves")}<span>${washing ? "Stop wash" : "Wash mop"}</span></button>`);
+  }
   if (d.can_dry) tiles.push(`<button class="dock-btn ${d.drying ? "on" : ""}" data-act="${d.drying ? "dry_stop" : "dry_start"}">${icon("sun")}<span>${d.drying ? "Stop drying" : "Dry mop"}</span></button>`);
   card.innerHTML = `<div class="dock-head"><div class="label" id="lbl-dock">${icon("dock")}Dock</div><div class="tank-row">${tanks}</div></div>
     <div class="dock-actions" role="group" aria-labelledby="lbl-dock">${tiles.join("")}</div>`;

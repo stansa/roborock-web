@@ -32,6 +32,7 @@ export interface Layers {
   carpets: boolean;
   obstacles: boolean;
   restrictions: boolean;
+  fixtures: boolean; // furniture, curtains, thresholds and the other map objects
   candy: boolean; // candy mode: the robot eats candies on the map
   face: boolean; // the robot has a face and moods
   bunnies: boolean; // dust bunnies gather in overdue rooms
@@ -94,7 +95,7 @@ function savedLayers(): Layers {
     // Christmas decorations come on by themselves from December to Epiphany.
   const d = new Date();
   const xmas = d.getMonth() === 11 || (d.getMonth() === 0 && d.getDate() <= 6);
-  const all: Layers = { path: true, carpets: true, obstacles: true, restrictions: true, candy: false, face: true, bunnies: false, winter: xmas, sound: false };
+  const all: Layers = { path: true, carpets: true, obstacles: true, restrictions: true, fixtures: true, candy: false, face: true, bunnies: false, winter: xmas, sound: false };
   try {
     return { ...all, ...(JSON.parse(localStorage.getItem("layers") || "{}") as Partial<Layers>) };
   } catch {
